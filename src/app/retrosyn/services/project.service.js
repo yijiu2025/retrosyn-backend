@@ -5,6 +5,7 @@ import { assertCanCreateProject, getUsage } from './quota.service.js';
 import { badRequest, notFound } from '../utils/errors.js';
 import { newPublicId } from '../utils/public-id.js';
 import { PROJECT_STATUS } from '../utils/constants.js';
+import { assertNotRestricted } from './restricted.service.js';
 
 function cleanText(value, max = 200) {
   return typeof value === 'string' ? value.trim().slice(0, max) : '';
@@ -33,6 +34,7 @@ class ProjectService {
   async create(user, payload = {}) {
     const targetSmiles = cleanText(payload.targetSmiles || payload.target_smiles, 4000);
     if (!targetSmiles) throw badRequest('targetSmiles 不能为空');
+    assertNotRestricted({ targetSmiles, targetName: payload.targetName || payload.target_name, targetCas: payload.targetCas || payload.target_cas });
     await assertCanCreateProject(user);
     const status = PROJECT_STATUS.includes(payload.status) ? payload.status : 'active';
     return projectDao.create({

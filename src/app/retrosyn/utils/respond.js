@@ -20,7 +20,7 @@ function withFail(fn) {
       return reply.code(statusCode).send({
         code: statusCode,
         message: err?.message || '服务异常',
-        data: null
+        data: err?.code && String(err.code).startsWith('RETROSIN_') ? { errorCode: err.code } : null
       });
     }
   };

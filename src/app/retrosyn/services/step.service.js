@@ -3,6 +3,7 @@ import stepDao from '../dao/step.dao.js';
 import { badRequest, notFound } from '../utils/errors.js';
 import { newPublicId } from '../utils/public-id.js';
 import { STEP_ORIGIN, STEP_STATUS } from '../utils/constants.js';
+import { assertNotRestricted } from './restricted.service.js';
 
 function clean(value, max = 200) {
   return typeof value === 'string' ? value.trim().slice(0, max) : '';
@@ -27,6 +28,7 @@ class StepService {
     if (!route) throw notFound('路线不存在');
     const productSmiles = clean(payload.productSmiles || payload.product_smiles, 4000);
     if (!productSmiles) throw badRequest('productSmiles 不能为空');
+    assertNotRestricted(payload);
     const maxIndex = await stepDao.maxStepIndex(route.id);
     const origin = STEP_ORIGIN.includes(payload.origin) ? payload.origin : 'manual';
     const status = STEP_STATUS.includes(payload.status) ? payload.status : 'draft';
@@ -55,6 +57,7 @@ class StepService {
   async update(user, publicId, payload = {}) {
     const step = await stepDao.findOwned(user.userId, publicId);
     if (!step) throw notFound('步骤不存在');
+    assertNotRestricted(payload);
     if (payload.rev !== undefined && Number(payload.rev) !== step.rev) {
       const err = new Error('步骤已被其他端修改');
       err.code = 'RETROSIN_CONFLICT';

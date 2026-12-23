@@ -47,7 +47,10 @@ async function registerChemRoutes(fastify) {
       if (!body.smiles) throw badRequest('smiles 不能为空');
       const data = await requestInfer('/v1/chem/depict', {
         method: 'POST',
-        body: { smiles: String(body.smiles).slice(0, 4000), format: body.format === 'mol' ? 'mol' : 'svg' },
+        body: {
+          smiles: String(body.smiles).slice(0, 4000),
+          format: body.format === 'mol' || body.format === 'molfile' ? 'molfile' : 'svg'
+        },
         timeoutMs: 15000
       });
       return reply.result.success('绘制完成', data);

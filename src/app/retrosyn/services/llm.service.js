@@ -300,6 +300,64 @@ class LlmService {
     return { text: result.text, model: result.model, source: profile.source, module };
   }
 
+  /**
+   * 基于客户端本地上下文执行单模块分析（本地优先数据不上云，结果仅返回不落库）
+   * @param {object} user
+   * @param {object} payload { module, context, source?, profileId?, timeoutMs? }
+   */
+  async analyzeContext(user, payload = {}) {
+    const module = payload.module || 'summary';
+    const moduleInfo = LLM_MODULES[module];
+    if (!moduleInfo) throw badRequest('module 非法');
+    const context = payload.context;
+    if (!context || typeof context !== 'object' || Array.isArray(context)) throw badRequest('context 必须为对象');
+    const restriction = checkPayload(context);
+    if (restriction.blocked && !['safety', 'toxicity'].includes(module)) assertNotRestricted(context);
+    const profile = await resolveProfile(user, payload);
+    const result = await callChat(profile, [
+      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'user', content: buildUserPrompt(module, context, moduleInfo) }
+    ], { timeoutMs: payload.timeoutMs });
+    return {
+      module,
+      title: moduleInfo.title,
+      text: result.text,
+      model: result.model,
+      source: profile.source,
+      usage: result.usage,
+      promptVersion: PROMPT_VERSION
+    };
+  }
+
+  /**
+   * 基于本地上下文的追问
+   * @param {object} user
+   * @param {object} payload { module, question, context, previousText?, source?, profileId?, timeoutMs? }
+   */
+  async followupContext(user, payload = {}) {
+    const question = typeof payload.question === 'string' ? payload.question.trim().slice(0, 2000) : '';
+    if (!question) throw badRequest('question 不能为空');
+    const module = payload.module || 'summary';
+    const moduleInfo = LLM_MODULES[module];
+    if (!moduleInfo) throw badRequest('module 非法');
+    const context = payload.context && typeof payload.context === 'object' ? payload.context : {};
+    const restriction = checkPayload(context);
+    if (restriction.blocked && !['safety', 'toxicity'].includes(module)) assertNotRestricted(context);
+    const profile = await resolveProfile(user, payload);
+    const previousText = typeof payload.previousText === 'string' ? payload.previousText.slice(0, 6000) : '';
+    const result = await callChat(profile, [
+      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'user', content: `已有分析（${moduleInfo.title}）：
+${previousText}
+
+上下文：
+${JSON.stringify(context).slice(0, 8000)}
+
+用户追问：${question}` }
+    ], { timeoutMs: payload.timeoutMs });
+    return { module, text: result.text, model: result.model, source: profile.source, usage: result.usage };
+  }
+
   listModules() {
     return {
       items: Object.entries(LLM_MODULES).map(([key, value]) => ({ key, title: value.title }))

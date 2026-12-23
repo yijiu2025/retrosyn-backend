@@ -38,6 +38,33 @@ async function registerLlmRoutes(fastify) {
     })
   });
 
+
+  registerSecureRoute(fastify, {
+    name: 'retrosynLlmAnalyzeContext',
+    alias: '本地上下文 LLM 分析',
+    method: 'POST',
+    url: '/llm/analyze-context',
+    requireLogin: true,
+    requirePermission: P.LLM.USE,
+    handler: withFail(async (request, reply) => {
+      const data = await llmService.analyzeContext(request.state.user, request.body || {});
+      return reply.result.success('分析完成', data);
+    })
+  });
+
+  registerSecureRoute(fastify, {
+    name: 'retrosynLlmFollowupContext',
+    alias: '本地上下文 LLM 追问',
+    method: 'POST',
+    url: '/llm/followup-context',
+    requireLogin: true,
+    requirePermission: P.LLM.USE,
+    handler: withFail(async (request, reply) => {
+      const data = await llmService.followupContext(request.state.user, request.body || {});
+      return reply.result.success('获取成功', data);
+    })
+  });
+
   registerSecureRoute(fastify, {
     name: 'retrosynLlmFollowup',
     alias: 'LLM 追问',

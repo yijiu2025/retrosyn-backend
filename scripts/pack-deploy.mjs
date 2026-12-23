@@ -4,8 +4,8 @@
  *
  * 用法：npm run pack:deploy
  * 输出：dist-deploy/retrosyn-backend/
- * 包含：index.js、src、migrations、运维 scripts、package.json、环境模板、README、LICENSE、运行期空目录
- * 不包含：node_modules、.env*、Docker 文件、测试、本地缓存、dist-deploy 本身
+ * 包含：index.js、src、migrations、运维 scripts、精简 package.json、环境模板、部署配置、README、LICENSE、运行期空目录
+ * 不包含：node_modules、.env*（已有会保留）、开发依赖/脚本、Docker 文件、测试、本地缓存、dist-deploy 本身
  */
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -20,9 +20,6 @@ const COPY_ITEMS = [
   'migrations',
   'scripts',
   'deployment',
-  'package.json',
-  'nodemon.json',
-  'start-dev.cmd',
   'start-prod.cmd',
   'package-lock.json',
   '.env.example',
@@ -55,6 +52,42 @@ for (const item of COPY_ITEMS) {
   cpSync(src, join(outRoot, item), { recursive: true });
 }
 
+/** 部署包不需要打包器本身 */
+const copiedPacker = join(outRoot, 'scripts', 'pack-deploy.mjs');
+if (existsSync(copiedPacker)) rmSync(copiedPacker, { force: true });
+
+// 生成精简生产 package.json：去掉 devDependencies / lint / dev / prepare，全部脚本使用 .env.production
+const sourcePkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
+const prodScripts = {
+  start: 'node --env-file=.env.production index.js',
+  prestart: 'node --env-file=.env.production scripts/bootstrap-superadmin.js',
+  migrate: 'node --env-file=.env.production src/framework/persistence/db/migrate.js',
+  'migrate:prod': 'node --env-file=.env.production src/framework/persistence/db/migrate.js',
+  'bootstrap:admin': 'node --env-file=.env.production scripts/bootstrap-superadmin.js',
+  'bootstrap:admin:prod': 'node --env-file=.env.production scripts/bootstrap-superadmin.js',
+  'setup:admin': 'node --env-file=.env.production scripts/setup-superadmin.js',
+  'setup:admin:prod': 'node --env-file=.env.production scripts/setup-superadmin.js',
+  'revoke:admin': 'node --env-file=.env.production scripts/revoke-superadmin.js',
+  'revoke:admin:prod': 'node --env-file=.env.production scripts/revoke-superadmin.js',
+  'seed:buttons': 'node --env-file=.env.production scripts/seed-admin-buttons.js',
+  'seed:buttons:prod': 'node --env-file=.env.production scripts/seed-admin-buttons.js',
+  cli: 'node --env-file=.env.production scripts/cli.js',
+  'cli:prod': 'node --env-file=.env.production scripts/cli.js'
+};
+const prodPkg = {
+  name: sourcePkg.name,
+  version: sourcePkg.version,
+  description: sourcePkg.description,
+  type: sourcePkg.type,
+  main: sourcePkg.main,
+  scripts: prodScripts,
+  license: sourcePkg.license,
+  dependencies: sourcePkg.dependencies,
+  overrides: sourcePkg.overrides,
+  engines: sourcePkg.engines
+};
+writeFileSync(join(outRoot, 'package.json'), JSON.stringify(prodPkg, null, 2) + '\n');
+
 for (const dir of EMPTY_DIRS) {
   const target = join(outRoot, dir);
   mkdirSync(target, { recursive: true });
@@ -65,6 +98,5 @@ console.log(`✅ 已生成可部署目录：${outRoot}`);
 console.log('下一步在服务器上执行：');
 console.log('  cp .env.example .env.production   # 修改所有配置与密钥');
 console.log('  npm install --omit=dev --ignore-scripts --no-audit --no-fund');
-console.log('  npm run migrate:prod');
-console.log('  npm run bootstrap:admin:prod');
-console.log('  npm start');
+console.log('  npm run migrate');
+console.log('  npm start                         # prestart 会幂等注入默认超管');

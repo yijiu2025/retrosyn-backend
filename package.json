@@ -6,15 +6,20 @@
   "main": "index.js",
   "scripts": {
     "dev": "chcp 65001 >nul 2>&1 && nodemon --env-file=.env index.js",
+    "prestart": "node --env-file=.env.production scripts/bootstrap-superadmin.js",
     "start": "node --env-file=.env.production index.js",
     "migrate": "node --env-file=.env src/framework/persistence/db/migrate.js",
     "migrate:prod": "node --env-file=.env.production src/framework/persistence/db/migrate.js",
     "bootstrap:admin": "node --env-file=.env scripts/bootstrap-superadmin.js",
     "bootstrap:admin:prod": "node --env-file=.env.production scripts/bootstrap-superadmin.js",
     "setup:admin": "node --env-file=.env scripts/setup-superadmin.js",
+    "setup:admin:prod": "node --env-file=.env.production scripts/setup-superadmin.js",
     "revoke:admin": "node --env-file=.env scripts/revoke-superadmin.js",
+    "revoke:admin:prod": "node --env-file=.env.production scripts/revoke-superadmin.js",
     "seed:buttons": "node --env-file=.env scripts/seed-admin-buttons.js",
+    "seed:buttons:prod": "node --env-file=.env.production scripts/seed-admin-buttons.js",
     "cli": "node --env-file=.env scripts/cli.js",
+    "cli:prod": "node --env-file=.env.production scripts/cli.js",
     "lint": "eslint . --fix",
     "lint:check": "eslint .",
     "format": "prettier --write .",
@@ -95,7 +100,8 @@
     "@babel/core": "^7.29.6",
     "uuid": "$uuid",
     "minimatch": "^11.0.3",
-    "glob": "^14.0.3"
+    "glob": "^14.0.3",
+    "semver": "^7.8.6"
   },
   "engines": {
     "node": ">=24.9.0"

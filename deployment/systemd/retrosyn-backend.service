@@ -1,0 +1,22 @@
+[Unit]
+Description=RetroSyn backend (CoreFlow-based Fastify server)
+After=network.target mysql.service redis.service
+
+[Service]
+Type=simple
+User=retrosyn
+Group=retrosyn
+WorkingDirectory=/opt/retrosyn-backend
+EnvironmentFile=/opt/retrosyn-backend/.env.production
+ExecStart=/usr/bin/node --env-file=/opt/retrosyn-backend/.env.production index.js
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65535
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/retrosyn-backend/data /opt/retrosyn-backend/logs /opt/retrosyn-backend/public /opt/retrosyn-backend/storage
+
+[Install]
+WantedBy=multi-user.target

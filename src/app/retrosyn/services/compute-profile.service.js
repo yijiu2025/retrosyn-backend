@@ -2,20 +2,10 @@ import { getModel } from '../../../framework/persistence/db/index.js';
 import { encryptSecret, decryptSecret, maskSecret } from '../../../framework/security/crypto/symmetric.js';
 import { badRequest, notFound } from '../utils/errors.js';
 import { newPublicId } from '../utils/public-id.js';
+import { assertSafeExternalUrl } from '../utils/url-guard.js';
 
-function assertHttpBaseUrl(raw) {
-  let url;
-  try {
-    url = new URL(String(raw));
-  } catch {
-    throw badRequest('baseUrl 格式非法');
-  }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw badRequest('只允许 http/https');
-  const host = url.hostname.toLowerCase();
-  if (host === 'localhost' || host === '::1' || host.endsWith('.local') || /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host)) {
-    throw badRequest('不允许 localhost/环回/私有地址；内网推理请使用自建部署 env');
-  }
-  return url.toString().replace(/\/$/, '');
+async function assertHttpBaseUrl(raw) {
+  return assertSafeExternalUrl(raw);
 }
 
 function publicView(row) {
@@ -49,7 +39,7 @@ class ComputeProfileService {
       const row = await this.model().findOne({ where: { user_id: user.userId, public_id: publicId } });
       if (!row) throw notFound('推理源不存在');
       if (payload.name !== undefined) row.name = String(payload.name).slice(0, 100);
-      if (payload.baseUrl !== undefined) row.baseUrl = assertHttpBaseUrl(payload.baseUrl);
+      if (payload.baseUrl !== undefined) row.baseUrl = await assertHttpBaseUrl(payload.baseUrl);
       if (apiKey !== undefined && apiKey !== '' && !String(apiKey).includes('*')) row.apiKeyEnc = apiKey ? encryptSecret(String(apiKey)) : null;
       if (payload.protocolVersion !== undefined) row.protocolVersion = String(payload.protocolVersion).slice(0, 16);
       row.rev = (row.rev || 0) + 1;
@@ -61,7 +51,7 @@ class ComputeProfileService {
       publicId: newPublicId('cmp'),
       userId: user.userId,
       name: String(payload.name).slice(0, 100),
-      baseUrl: assertHttpBaseUrl(payload.baseUrl),
+      baseUrl: await assertHttpBaseUrl(payload.baseUrl),
       apiKeyEnc: apiKey ? encryptSecret(String(apiKey)) : null,
       protocolVersion: String(payload.protocolVersion || '1').slice(0, 16),
       active: Boolean(payload.active),

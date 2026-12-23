@@ -2,6 +2,7 @@ import { getModel } from '../../../framework/persistence/db/index.js';
 import { encryptSecret, decryptSecret, maskSecret } from '../../../framework/security/crypto/symmetric.js';
 import { badRequest, notFound } from '../utils/errors.js';
 import { newPublicId } from '../utils/public-id.js';
+import { assertSafeExternalUrl } from '../utils/url-guard.js';
 
 function publicView(row) {
   const data = row.toJSON();
@@ -37,7 +38,7 @@ class LlmProfileService {
       const row = await this.model().findOne({ where: { user_id: user.userId, public_id: publicId } });
       if (!row) throw notFound('LLM 配置不存在');
       if (payload.name !== undefined) row.name = String(payload.name).slice(0, 100);
-      if (payload.baseUrl !== undefined) row.baseUrl = payload.baseUrl ? String(payload.baseUrl).slice(0, 500) : null;
+      if (payload.baseUrl !== undefined) row.baseUrl = payload.baseUrl ? await assertSafeExternalUrl(String(payload.baseUrl).slice(0, 500)) : null;
       if (payload.model !== undefined) row.model = payload.model ? String(payload.model).slice(0, 128) : null;
       if (apiKey !== undefined && apiKey !== '' && !String(apiKey).includes('*')) row.apiKeyEnc = apiKey ? encryptSecret(String(apiKey)) : null;
       if (payload.maxTokens !== undefined) row.maxTokens = Number(payload.maxTokens) || null;
@@ -52,7 +53,7 @@ class LlmProfileService {
       userId: user.userId,
       name: String(payload.name).slice(0, 100),
       source: payload.source || 'personal',
-      baseUrl: payload.baseUrl ? String(payload.baseUrl).slice(0, 500) : null,
+      baseUrl: payload.baseUrl ? await assertSafeExternalUrl(String(payload.baseUrl).slice(0, 500)) : null,
       model: payload.model ? String(payload.model).slice(0, 128) : null,
       apiKeyEnc: apiKey ? encryptSecret(String(apiKey)) : null,
       maxTokens: payload.maxTokens ? Number(payload.maxTokens) : null,

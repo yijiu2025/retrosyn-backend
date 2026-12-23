@@ -42,20 +42,27 @@ function checkSubstance(item = {}) {
  */
 function checkPayload(payload = {}) {
   const candidates = [];
-  const push = obj => {
-    if (!obj || typeof obj !== 'object') return;
-    if (obj.smiles || obj.name || obj.cas || obj.productSmiles || obj.targetSmiles) {
+  const seen = new Set();
+  const queue = [{ value: payload, depth: 0 }];
+  while (queue.length > 0 && candidates.length < 500) {
+    const { value, depth } = queue.shift();
+    if (!value || typeof value !== 'object' || depth > 6 || seen.has(value)) continue;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) queue.push({ value: item, depth: depth + 1 });
+      continue;
+    }
+    if (value.smiles || value.name || value.cas || value.productSmiles || value.targetSmiles) {
       candidates.push({
-        smiles: obj.smiles || obj.productSmiles || obj.targetSmiles,
-        name: obj.name || obj.productName || obj.targetName,
-        cas: obj.cas || obj.targetCas
+        smiles: value.smiles || value.productSmiles || value.targetSmiles,
+        name: value.name || value.productName || value.targetName || value.title,
+        cas: value.cas || value.targetCas
       });
     }
-  };
-  push(payload);
-  if (Array.isArray(payload.reactantsJson)) payload.reactantsJson.forEach(push);
-  if (Array.isArray(payload.reagentsJson)) payload.reagentsJson.forEach(push);
-  if (Array.isArray(payload.steps)) payload.steps.forEach(push);
+    for (const child of Object.values(value)) {
+      if (child && typeof child === 'object') queue.push({ value: child, depth: depth + 1 });
+    }
+  }
   const matches = [];
   for (const item of candidates) {
     const result = checkSubstance(item);

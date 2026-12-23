@@ -21,6 +21,7 @@ const COPY_ITEMS = [
   'scripts',
   'deployment',
   'package.json',
+  'nodemon.json',
   'start-dev.cmd',
   'start-prod.cmd',
   'package-lock.json',

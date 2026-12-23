@@ -30,10 +30,9 @@ chmod 600 .env.production
 - `SUPERADMIN_EMAIL`、`SUPERADMIN_USERNAME`、`SUPERADMIN_PASSWORD`（仅首次无超管时创建）
 - `PROXY_TRUST_CIDR`（若前面有 Nginx，填代理确切地址，如 `127.0.0.1`）
 
-## 3. 安装、迁移、启动
+## 3. 迁移、启动（已内置生产 node_modules，无需 npm install）
 
 ```bash
-npm install --omit=dev --ignore-scripts --no-audit --no-fund
 npm run migrate
 npm start
 ```
@@ -61,5 +60,5 @@ sudo journalctl -u retrosyn-backend -f
 ## 6. 备份与升级
 
 - 备份：`mysqldump` + `data/`、`public/`、`storage/`、`logs/`（按需）
-- 升级：`npm run pack:deploy` 生成新包 → 保留 `.env.production` → `npm install --omit=dev --ignore-scripts` → `npm run migrate` → 重启 `systemctl restart retrosyn-backend`
+- 升级：开发机 `npm run pack:deploy` 生成新包（已自带 node_modules）→ 上传并保留 `.env.production` → `npm run migrate` → 重启 `systemctl restart retrosyn-backend`
 - 迁移前先备份数据库；回滚用上一版包与对应数据库备份

@@ -10,18 +10,13 @@ if not exist ".env.production" (
 )
 
 if not exist "node_modules" (
-  echo 正在安装生产依赖...
-  call npm install --omit=dev --ignore-scripts --no-audit --no-fund
-  if errorlevel 1 exit /b 1
+  echo 缺少 node_modules：请用 npm run pack:deploy 重新生成内置依赖的部署包。
+  exit /b 1
 )
 
 echo 执行数据库迁移...
-call npm run migrate:prod
+call npm run migrate
 if errorlevel 1 exit /b 1
 
-echo 注入默认超管（已有超管会自动跳过）...
-call npm run bootstrap:admin:prod
-if errorlevel 1 exit /b 1
-
-echo 启动生产服务...
+echo 启动生产服务（prestart 会幂等注入默认超管）...
 call npm start

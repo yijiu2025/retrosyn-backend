@@ -6,7 +6,7 @@
 
 | 文件 | 用途 |
 | --- | --- |
-| `bootstrap-superadmin.js` | 部署时按 `SUPERADMIN_EMAIL / SUPERADMIN_USERNAME / SUPERADMIN_PASSWORD` 幂等注入默认超管（容器入口自动调用） |
+| `bootstrap-superadmin.js` | 部署时按 `SUPERADMIN_EMAIL / SUPERADMIN_USERNAME / SUPERADMIN_PASSWORD` 幂等注入默认超管（`npm start` 的 prestart 自动调用） |
 | `setup-superadmin.js` | 交互式创建/授予超级管理员（本地开发或运维手工执行） |
 | `revoke-superadmin.js` | 撤销超级管理员角色 |
 | `seed-admin-buttons.js` | 初始化管理端按钮权限种子 |
@@ -15,6 +15,6 @@
 
 ## 使用注意
 
-- 这些脚本需要服务器 `.env`/环境变量中的 DB/Redis 凭据，**只在服务器 shell 或一次性容器执行**，不要通过 HTTP 暴露。
+- 这些脚本需要服务器 `.env.production`（部署包）/ `.env`（开发）中的 DB/Redis 凭据，**只在服务器 shell 或一次性容器执行**，不要通过 HTTP 暴露。
 - 部署时默认超管只在「当前没有任何 superadmin」时创建；用户登录后修改邮箱，重启不会重复创建。
 - `cli.js db rollback` 会回滚最近一次迁移；操作前先备份数据库。

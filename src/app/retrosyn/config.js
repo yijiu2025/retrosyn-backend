@@ -14,6 +14,28 @@ const retrosynConfig = {
   description: '项目化逆合成分析、路线/步骤管理、投料表与实验记录、笔记与共享算力',
   permission_app_id: 'retrosyn',
   default_role: 'retrosyn_user',
+  oauth_client: {
+    client_id: 'retrosyn',
+    client_name: 'RetroSyn',
+    client_secret: null,
+    redirect_uris: [
+      'http://localhost:5180/',
+      'http://localhost:5180/retrosyn/',
+      'http://127.0.0.1:5180/',
+      'http://127.0.0.1:5180/retrosyn/',
+      'retrosyn://auth/callback'
+    ],
+    grant_types: ['authorization_code', 'refresh_token', 'urn:ietf:params:oauth:grant-type:device_code'],
+    response_types: ['code'],
+    scope: 'openid profile email',
+    token_endpoint_auth_method: 'none',
+    application_type: 'web',
+    skip_consent: true,
+    scope_metadata: {
+      profile: { name: '公开资料', desc: '获取你的用户名、昵称、头像，用于展示' },
+      email: { name: '邮箱', desc: '获取你的邮箱，用于账号与备份通知' }
+    }
+  },
   /**
    * 前端产物挂载：构建产物放 webapps/retrosyn/，挂到 /retrosyn/。
    * 若前端由 Nginx/CDN 独立部署，可把 enabled 置 false 关闭此挂载。

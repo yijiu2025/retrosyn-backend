@@ -7,7 +7,7 @@
  * 包含：index.js、src、migrations、运维 scripts、package.json、环境模板、README、LICENSE、运行期空目录
  * 不包含：node_modules、.env*、Docker 文件、测试、本地缓存、dist-deploy 本身
  */
-import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -32,9 +32,22 @@ const COPY_ITEMS = [
 
 const EMPTY_DIRS = ['data', 'logs', 'public', 'storage'];
 
+/** 重新打包时保留已有环境配置，避免误删服务器配置（仍在 .gitignore 内，不入库） */
+const PRESERVE_ENV = ['.env', '.env.production'];
+const preservedEnv = new Map();
+for (const name of PRESERVE_ENV) {
+  const file = join(outRoot, name);
+  if (existsSync(file)) preservedEnv.set(name, readFileSync(file));
+}
+
 // 清理后重建输出目录
 if (existsSync(outRoot)) rmSync(outRoot, { recursive: true, force: true });
 mkdirSync(outRoot, { recursive: true });
+
+for (const [name, content] of preservedEnv) {
+  writeFileSync(join(outRoot, name), content);
+  console.log(`ℹ️  已保留 ${name}`);
+}
 
 for (const item of COPY_ITEMS) {
   const src = join(repoRoot, item);

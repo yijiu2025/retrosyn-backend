@@ -1,0 +1,12 @@
+{
+  "name": "RetroSyn",
+  "app_id": "retrosyn",
+  "alias": "有机合成分析",
+  "prefix": "/api/retrosyn",
+  "owner_app_id": "retrosyn",
+  "description": "RetroSyn 有机合成分析与实验记录 API",
+  "enabled": true,
+  "requireLogin": false,
+  "allowIps": [],
+  "allowRoles": []
+}

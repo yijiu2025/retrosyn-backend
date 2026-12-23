@@ -8,7 +8,9 @@
     "dev": "chcp 65001 >nul 2>&1 && nodemon --env-file=.env index.js",
     "start": "node --env-file=.env.production index.js",
     "migrate": "node --env-file=.env src/framework/persistence/db/migrate.js",
+    "migrate:prod": "node --env-file=.env.production src/framework/persistence/db/migrate.js",
     "bootstrap:admin": "node --env-file=.env scripts/bootstrap-superadmin.js",
+    "bootstrap:admin:prod": "node --env-file=.env.production scripts/bootstrap-superadmin.js",
     "setup:admin": "node --env-file=.env scripts/setup-superadmin.js",
     "revoke:admin": "node --env-file=.env scripts/revoke-superadmin.js",
     "seed:buttons": "node --env-file=.env scripts/seed-admin-buttons.js",
@@ -18,7 +20,8 @@
     "format": "prettier --write .",
     "audit": "npm audit --production",
     "audit:fix": "npm audit fix --production",
-    "prepare": "husky"
+    "prepare": "husky",
+    "pack:deploy": "node scripts/pack-deploy.mjs"
   },
   "lint-staged": {
     "src/**/*.js": [

@@ -15,7 +15,7 @@ migrations/
 ├── key/        # oauth_key_pairs 密钥表
 ├── notice/     # notice_email_codes, notice_configs
 ├── session/    # session_user_session, session_tokens, session_logs
-├── posecraft/  # posecraft_work, posecraft_channel 等业务表
+├── retrosyn/   # retrosyn_project, retrosyn_route 等业务表（后续新增）
 └── guard/      # guard_configs 守卫配置表
 ```
 
@@ -27,7 +27,7 @@ migrations/
 <应用子目录>/YYYYMMDDHHMMSS-描述.js
 ```
 
-示例：`posecraft/20260530000001-create-payment-tables.js`
+示例：`retrosyn/20261223000001-create-retrosyn-tables.js`
 
 新建迁移时放入对应应用子目录；全局基线 `baseline-all-tables.js` 留在顶层。
 

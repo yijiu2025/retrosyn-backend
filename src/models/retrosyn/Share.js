@@ -13,6 +13,7 @@ const defineShare = (sequelize, DataTypes) => {
       expiresAt: { type: DataTypes.DATE, allowNull: true, field: 'expires_at' },
       revokedAt: { type: DataTypes.DATE, allowNull: true, field: 'revoked_at' },
       viewCount: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0, field: 'view_count' },
+      content: { type: DataTypes.TEXT('long'), allowNull: true },
       rev: { type: DataTypes.BIGINT, allowNull: false, defaultValue: 0 },
       deleteVersion: { type: DataTypes.BIGINT, allowNull: false, defaultValue: 0, field: 'delete_version' }
     },

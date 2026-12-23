@@ -88,6 +88,27 @@ function runMigrations() {
 }
 
 /**
+ * 部署时注入默认超级管理员（幂等）
+ * 仅当配置了 SUPERADMIN_EMAIL + SUPERADMIN_PASSWORD 时执行；已有超管会自动跳过。
+ *
+ * @returns {Promise<number>} 子进程退出码
+ */
+function runBootstrapAdmin() {
+  return new Promise(resolve => {
+    out('🛡️  [entrypoint] 检测到默认超管配置，执行幂等注入...');
+    const child = spawn(process.execPath, ['scripts/bootstrap-superadmin.js'], {
+      stdio: 'inherit',
+      env: process.env
+    });
+    child.once('exit', code => resolve(code ?? 1));
+    child.once('error', err => {
+      out(`❌ [entrypoint] 默认超管注入进程启动失败：${err.message}`);
+      resolve(1);
+    });
+  });
+}
+
+/**
  * 启动应用并把信号转发给它
  *
  * 应用自己是 PID 1 的子进程（PID 1 是 tini，见 Dockerfile），因此这里必须
@@ -170,6 +191,15 @@ async function main() {
       process.exit(code);
     }
     out('✅ [entrypoint] 迁移完成');
+  }
+
+  if (process.env.SUPERADMIN_EMAIL && process.env.SUPERADMIN_PASSWORD) {
+    const code = await runBootstrapAdmin();
+    if (code !== 0) {
+      out(`⛔ [entrypoint] 默认超管注入失败（退出码 ${code}），不启动应用`);
+      process.exit(code);
+    }
+    out('✅ [entrypoint] 默认超管注入完成');
   }
 
   out('▶️  [entrypoint] 启动应用：node index.js');

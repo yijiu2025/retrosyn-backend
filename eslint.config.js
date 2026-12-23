@@ -2,7 +2,6 @@ import js from '@eslint/js';
 import globals from 'globals';
 import prettierConfig from 'eslint-config-prettier';
 import prettierPlugin from 'eslint-plugin-prettier';
-import jestPlugin from 'eslint-plugin-jest';
 
 export default [
   js.configs.recommended,
@@ -14,13 +13,11 @@ export default [
       sourceType: 'module',
       globals: {
         ...globals.node,
-        ...globals.jest,
         db: 'readonly'
       }
     },
     plugins: {
-      prettier: prettierPlugin,
-      jest: jestPlugin
+      prettier: prettierPlugin
     },
     rules: {
       'no-unused-vars': [
@@ -45,10 +42,7 @@ export default [
           endOfLine: 'lf',
           trailingComma: 'none'
         }
-      ],
-      ...jestPlugin.configs.recommended.rules,
-      'jest/no-focused-tests': 'error',
-      'jest/expect-expect': ['warn', { assertFunctionNames: ['expect', 'expectCode'] }]
+      ]
     }
   },
 
@@ -98,33 +92,6 @@ export default [
           message: '默认导出须放在文件末尾：先把值命名（`const x = ...`）或把函数具名化，再在末尾 `export default x;`'
         }
       ]
-    }
-  },
-
-  {
-    files: ['scripts/jest/shims/**/*.cjs'],
-    rules: {
-      'no-case-declarations': 'off',
-      'no-useless-escape': 'off',
-      'no-unused-vars': ['warn', { vars: 'all', args: 'none', ignoreRestSiblings: true }]
-    }
-  },
-
-  {
-    files: ['packages/**/*.js'],
-    languageOptions: {
-      globals: {
-        ...globals.browser
-      }
-    }
-  },
-
-  {
-    files: ['packages/**/*.mjs'],
-    languageOptions: {
-      globals: {
-        ...globals.node
-      }
     }
   },
 

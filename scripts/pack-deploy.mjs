@@ -1,26 +1,18 @@
 #!/usr/bin/env node
 /**
- * 生成可直接部署的干净后端目录（非 Docker 部署用，已内置生产 node_modules）
+ * 生成可直接部署的干净后端目录（非 Docker 部署用）
  *
- * 用法：
- *   npm run pack:deploy                         # 按当前系统平台安装依赖
- *   npm run pack:deploy -- --platform=linux     # 为 Linux x64 安装依赖（sharp 原生二进制匹配）
- *   npm run pack:deploy -- --no-deps            # 不内置 node_modules（服务器自行 npm install）
- *
+ * 用法：npm run pack:deploy
  * 输出：dist-deploy/retrosyn-backend/
- * 包含：index.js、src、migrations、运维 scripts、精简 package.json、node_modules、环境模板、部署配置、README、LICENSE、运行期空目录
+ * 包含：入口、src、migrations、运维 scripts、精简 package.json、环境模板、部署配置、README、LICENSE、运行期空目录
+ * 不包含：node_modules（服务器直接 `npm install` 即可）、.env*（已有会保留）、Docker 文件、测试、本地缓存
  */
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const outRoot = join(repoRoot, 'dist-deploy', 'retrosyn-backend');
-
-const args = process.argv.slice(2);
-const noDeps = args.includes('--no-deps');
-const platformArg = (args.find(a => a.startsWith('--platform=')) || '').split('=')[1] || 'host';
 
 const COPY_ITEMS = [
   'index.js',
@@ -102,30 +94,9 @@ for (const dir of EMPTY_DIRS) {
   cpSync(join(repoRoot, dir, '.gitkeep'), join(target, '.gitkeep'));
 }
 
-// 内置生产依赖：服务器无需再 npm install
-if (!noDeps) {
-  const installArgs = ['install', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund', '--package-lock=false'];
-  if (platformArg === 'linux') installArgs.push('--os=linux', '--cpu=x64', '--libc=glibc');
-  if (platformArg === 'win32') installArgs.push('--os=win32', '--cpu=x64');
-  console.log(`📦 正在内置生产依赖（platform=${platformArg}）...`);
-  // 通过 npm 生命周期调用时直接用当前 npm-cli.js，避免 Windows 下 shell:true 的弃用警告
-  const npmCli = process.env.npm_execpath;
-  const spawnCmd = npmCli ? process.execPath : 'npm';
-  const spawnArgs = npmCli ? [npmCli, ...installArgs] : installArgs;
-  const result = spawnSync(spawnCmd, spawnArgs, {
-    cwd: outRoot,
-    stdio: 'inherit',
-    shell: !npmCli && process.platform === 'win32'
-  });
-  if (result.status !== 0) {
-    throw new Error(`生产依赖安装失败（退出码 ${result.status}）`);
-  }
-  console.log('✅ 已内置生产 node_modules');
-}
-
 console.log(`✅ 已生成可部署目录：${outRoot}`);
 console.log('下一步在服务器上执行：');
 console.log('  cp .env.example .env.production   # 修改所有配置与密钥');
+console.log('  npm install                       # 直接 npm install（生产包，无 devDependencies）');
 console.log('  npm run migrate');
 console.log('  npm start                         # prestart 会幂等注入默认超管');
-if (!noDeps) console.log('（node_modules 已内置，不需要在服务器执行 npm install）');

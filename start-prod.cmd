@@ -10,8 +10,9 @@ if not exist ".env.production" (
 )
 
 if not exist "node_modules" (
-  echo 缺少 node_modules：请用 npm run pack:deploy 重新生成内置依赖的部署包。
-  exit /b 1
+  echo 正在安装生产依赖...
+  call npm install
+  if errorlevel 1 exit /b 1
 )
 
 echo 执行数据库迁移...

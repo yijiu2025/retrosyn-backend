@@ -31,9 +31,10 @@ npm run pack:deploy
 ```
 
 2. 在服务器部署目录配置 `.env.production`（模板 `.env.example`），至少填 DB/Redis/密钥/CORS/`SUPERADMIN_*`。
-3. 迁移、启动（部署包已内置 node_modules，无需 npm install）：
+3. 安装、迁移、启动（部署包只有生产依赖，直接 npm install 即可）：
 
 ```bash
+npm install
 npm run migrate
 npm start        # prestart 会幂等注入默认超管，然后启动服务
 ```

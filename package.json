@@ -1,0 +1,107 @@
+{
+  "name": "retrosyn-backend",
+  "version": "0.1.0",
+  "description": "RetroSyn 服务器后端（基于 CoreFlow，可独立部署）",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "dev": "chcp 65001 >nul 2>&1 && nodemon --env-file=.env index.js",
+    "start": "node --env-file=.env.production index.js",
+    "migrate": "node --env-file=.env src/framework/persistence/db/migrate.js",
+    "setup:admin": "node --env-file=.env scripts/setup-superadmin.js",
+    "revoke:admin": "node --env-file=.env scripts/revoke-superadmin.js",
+    "seed:buttons": "node --env-file=.env scripts/seed-admin-buttons.js",
+    "cli": "node --env-file=.env scripts/cli.js",
+    "lint": "eslint . --fix",
+    "lint:check": "eslint .",
+    "format": "prettier --write .",
+    "test": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js",
+    "test:coverage": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js --coverage",
+    "verify:all": "node scripts/verify/run-all.mjs",
+    "verify:lock": "node scripts/verify/lock-mutex.mjs",
+    "verify:guard": "node scripts/verify/guard-sync.mjs",
+    "verify:queue": "node scripts/verify/queue-atomic.mjs",
+    "audit": "npm audit --production",
+    "audit:fix": "npm audit fix --production",
+    "prepare": "husky"
+  },
+  "lint-staged": {
+    "src/**/*.js": [
+      "eslint --fix",
+      "prettier --write"
+    ],
+    "migrations/**/*.js": [
+      "eslint --fix",
+      "prettier --write"
+    ],
+    "scripts/**/*.js": [
+      "eslint --fix",
+      "prettier --write"
+    ]
+  },
+  "keywords": [],
+  "author": "qirly",
+  "license": "GPL-3.0-only",
+  "dependencies": {
+    "@fastify/cookie": "11.1.5",
+    "@fastify/cors": "^11.3.1",
+    "@fastify/helmet": "^13.2.0",
+    "@fastify/multipart": "^10.1.6",
+    "@fastify/rate-limit": "^11.2.1",
+    "@fastify/static": "^10.1.8",
+    "@fastify/websocket": "^11.3.4",
+    "bcryptjs": "^3.0.3",
+    "cookie": "2.0.1",
+    "dotenv": "^18.0.9",
+    "fastify": "5.12.7",
+    "geoip-lite": "^2.0.3",
+    "jsonwebtoken": "^9.0.3",
+    "light-my-request": "6.8.0",
+    "lodash-es": "^4.18.1",
+    "mysql2": "^3.24.6",
+    "nodemailer": "^10.3.1",
+    "pino-pretty": "^13.2.0",
+    "redis": "^6.3.1",
+    "sequelize": "^6.37.8",
+    "sharp": "^0.35.5",
+    "stable-deviceid": "^1.0.3",
+    "svg-captcha": "^1.4.0",
+    "umzug": "^3.8.3",
+    "uuid": "^11.1.1",
+    "wb-logkit": "^1.0.0",
+    "yauzl": "^3.4.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.13.0",
+    "eslint-config-prettier": "^10.1.8",
+    "eslint-plugin-jest": "^29.17.0",
+    "eslint-plugin-prettier": "^5.5.7",
+    "globals": "^17.13.0",
+    "husky": "^9.1.7",
+    "jest": "^30.5.2",
+    "lint-staged": "^17.6.0",
+    "nodemon": "^3.1.14",
+    "prettier": "^3.9.10"
+  },
+  "overrides": {
+    "@fastify/busboy": "^3.2.1",
+    "brace-expansion": "^5.0.6",
+    "fast-uri": "^3.1.4",
+    "ajv": "^8.18.0",
+    "fast-copy": "^4.1.0",
+    "moment": "^2.31.0",
+    "eslint": {
+      "ajv": "^6.12.6"
+    },
+    "js-yaml": "^4.1.1",
+    "follow-redirects": "^1.16.2",
+    "@babel/core": "^7.29.6",
+    "uuid": "$uuid",
+    "minimatch": "^11.0.3",
+    "glob": "^14.0.3"
+  },
+  "engines": {
+    "node": ">=24.9.0"
+  }
+}

@@ -1,0 +1,181 @@
+/**
+ * 通知模板模型（纯内容）
+ *
+ * 一行 = 一封内容模板，只有 name/language/正文/变量/审批字段。
+ * 🔴 模板不再绑定事件码与渠道：事件 → 渠道 → 模板的映射由 notice_event_subscriptions
+ *    路由表负责（template_id 外键）。同一封模板可被任意事件/渠道引用，改正文不用动配置。
+ *
+ * @author yijiu2025
+ * @since 2026-11-22
+ */
+/**
+ * variables 列归一：JSON 列在 ORM 读出层是**字符串**（本项目已知行为，见
+ * user-profile.service 对 preferences 的同款处理），历史行里还存过双编码的 '"[]"'
+ * （2026-11-22 实测：面板模板页签因此整页白屏 —— 字符串没有 .join）。
+ * 这里统一收敛成 string[]，写入路径不受影响（Sequelize JSON 序列化照常）。
+ */
+function normalizeVariables(value) {
+  let cur = value;
+  for (let i = 0; i < 3 && typeof cur === 'string'; i++) {
+    try {
+      cur = JSON.parse(cur);
+    } catch {
+      /* 不是 JSON：按逗号/空白拆 */
+      return typeof cur === 'string' ? cur.split(/[,，\s]+/).filter(Boolean) : [];
+    }
+  }
+  return Array.isArray(cur) ? cur.filter(item => typeof item === 'string') : [];
+}
+
+/**
+ * variableDefs 列归一：TEXT 列读出是字符串，历史行可能双编码或部分损坏。
+ * 读出层只做收敛不抛错 —— 一条脏数据不能让整个模板列表白屏。
+ *
+ * @param {unknown} value 原始值
+ * @returns {Array<{key:string,label:string,description:string,defaultValue:string,required:boolean,example:string}>}
+ */
+function normalizeVariableDefs(value) {
+  let cur = value;
+  for (let i = 0; i < 3 && typeof cur === 'string'; i++) {
+    try {
+      cur = JSON.parse(cur);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(cur)) return [];
+  const seen = new Set();
+  const result = [];
+  for (const item of cur) {
+    if (!item || typeof item !== 'object') continue;
+    const key = String(item.key || '').trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    result.push({
+      key,
+      label: String(item.label || key),
+      description: String(item.description || ''),
+      defaultValue: String(item.defaultValue ?? ''),
+      required: Boolean(item.required),
+      example: String(item.example || '')
+    });
+  }
+  return result;
+}
+
+const defineNoticeTemplate = (sequelize, DataTypes) => {
+  const NoticeTemplate = sequelize.define(
+    'NoticeTemplate',
+    {
+      id: {
+        type: DataTypes.BIGINT,
+        primaryKey: true,
+        autoIncrement: true,
+        comment: '主键自增 ID'
+      },
+      name: {
+        type: DataTypes.STRING(64),
+        allowNull: false,
+        comment: '模板名称（管理页展示与版本快照引用）'
+      },
+      subject: {
+        type: DataTypes.STRING(200),
+        allowNull: true,
+        comment: '标题（邮件主题；其他渠道可留空）'
+      },
+      body: {
+        type: DataTypes.TEXT,
+        allowNull: false,
+        comment: '正文模板，变量写作 {{name}}'
+      },
+      format: {
+        type: DataTypes.STRING(8),
+        allowNull: false,
+        defaultValue: 'text',
+        comment:
+          '正文格式：text（纯文本/HTML 转义） | markdown（邮件正文安全渲染） | html（邮件原样，站内白名单清洗后 v-html）'
+      },
+      variableDefs: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+        comment: '变量定义（JSON 文本）；variables 列保留为 key 数组以兼容存量',
+        get() {
+          return normalizeVariableDefs(this.getDataValue('variableDefs'));
+        },
+        set(value) {
+          this.setDataValue('variableDefs', JSON.stringify(normalizeVariableDefs(value)));
+        }
+      },
+      variables: {
+        type: DataTypes.JSON,
+        allowNull: true,
+        comment: '声明过的变量名数组（由 variableDefs 的 key 派生，兼容存量）',
+        get() {
+          // 🔴 读出层归一（见上方 normalizeVariables 注释）：面板列表 .join、
+          //    模板更新时的变量校验（analyzeTemplate）都依赖这里是数组。
+          //    新行以 variableDefs 为准，旧行只有 variables 时继续走旧解析。
+          const defs = normalizeVariableDefs(this.getDataValue('variableDefs'));
+          return defs.length ? defs.map(def => def.key) : normalizeVariables(this.getDataValue('variables'));
+        }
+      },
+      enabled: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: true,
+        comment: '是否启用（停用后投递会回落到兜底正文）'
+      },
+      status: {
+        type: DataTypes.STRING(16),
+        allowNull: false,
+        defaultValue: 'draft',
+        comment: 'draft / pending / published / rejected；只有 published 参与自动匹配'
+      },
+      language: {
+        type: DataTypes.STRING(16),
+        allowNull: false,
+        defaultValue: 'zh-CN',
+        comment: '内容语言；同一内容的多语言版本是不同模板行，由路由表按语言引用'
+      },
+      version: {
+        type: DataTypes.INTEGER,
+        allowNull: false,
+        defaultValue: 1,
+        comment: '当前版本号，每次保存自增并写版本快照'
+      },
+      publishedAt: {
+        type: DataTypes.DATE,
+        allowNull: true,
+        field: 'published_at',
+        comment: '发布时间'
+      },
+      submittedAt: {
+        type: DataTypes.DATE,
+        allowNull: true,
+        field: 'submitted_at',
+        comment: '提交审批时间'
+      },
+      reviewedBy: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+        field: 'reviewed_by',
+        comment: '审批人用户 id'
+      },
+      reviewNote: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+        field: 'review_note',
+        comment: '审批意见'
+      }
+    },
+    {
+      tableName: 'notice_templates',
+      timestamps: true,
+      underscored: true
+      // 模板已是纯内容：无 code/channel，也就没有唯一键；重名允许（靠 id 区分）
+    }
+  );
+
+  return NoticeTemplate;
+};
+
+export default defineNoticeTemplate;

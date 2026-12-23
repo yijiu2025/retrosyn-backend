@@ -1,0 +1,136 @@
+node_modules/
+.env
+.env.local
+.env.production
+dist/
+dist-web/
+webapps/
+*.log
+.vscode/
+
+logs/
+npm-debug.log
+yarn-error.log
+coverage/
+.idea/
+run/
+suspect/
+.DS_Store
+*.sw*
+*.un~
+learn
+tokens.json
+
+# 公开上传目录（按 app 分层）：public/<app>/ 下是运行期写入的用户文件
+public/posecraft/*
+!public/posecraft/.gitkeep
+public/user/*
+!public/user/.gitkeep
+# console 的头像等用户上传：同样是运行期数据，绝不入库（曾混进过 avatar-*.jpg）
+public/console/*
+!public/console/.gitkeep
+
+# admin 与 console 同构：头像等上传也是运行期数据，不能随代码提交
+public/admin/*
+!public/admin/.gitkeep
+# 历史：firewall 前端曾把构建产物写到这里（outDir 已改为本工程 dist/，由 nginx/CDN 部署）。
+# 保留忽略只为挡住旧分支/旧缓存误建出来的产物。
+public/firewall/
+
+# 私有文件根：**不在静态根下**，只经 /api/files/v1/:app/* 鉴权下载
+storage/*
+!storage/.gitkeep
+
+# 运行期数据根（配置热改 JSON / 流量统计）：属于部署状态，不进仓库
+# 缺文件时各处都有内置默认值兜底，首次写入时自动创建
+data/*
+!data/.gitkeep
+
+# VitePress 构建缓存
+docs/.vitepress/cache
+docs/.vitepress/dist
+docs/.vitepress/.temp
+docs/.vitepress/config.ts.timestamp-*.mjs
+
+# wb-log 已独立成库（https://github.com/yijiu2025/log），经 npm workspace 软链使用
+packages/log/
+packages/log-backup-*/
+# 注：主题内核 `skinsuite` 同样是独立仓（https://github.com/yijiu2025/theme，npm 同名已发布），
+#     但它是以 **submodule** 方式挂进来的（见 .gitmodules），因此不在此处忽略。
+
+架构文件/kx-lang-extension/
+架构文件/kx-lang/
+# 损坏的 .git 备份（本地修复仓库时留下，不提交）
+.git.broken/
+.git.broken
+
+# Mimosa 安全扫描器临时产物
+.mimosa/
+
+# oauth21 构建产物（tarball 分发包，不入库）
+oauth21/*.tar.gz
+
+# TypeScript 增量构建缓存（tsc -b 生成，不入库）
+*.tsbuildinfo
+
+# 临时探针 / 一次性脚本的落地目录（跑真库验证时生成，切勿入库）
+.tmp-probe/
+.tmp/
+tmp/
+
+# 流量探针的输出明细（.tmp-probe/measure-load-budget.mjs 写在 cwd，也就是仓库根）
+_budget-*.json
+
+# src 目录的临时压缩备份（本地修复仓库时留下，不入库）
+src.zip
+
+# retroweb 前端仓库（根目录下那个，它自带 .git，属嵌套仓）
+# 🔴 必须带前导斜杠：写成 `retroweb/` 会匹配**任意层级**的同名目录，
+#    把后端模块 src/models/retroweb/、src/api/retroweb/、migrations/retroweb/
+#    一并忽略掉（新文件 git add 不进去，且没有任何报错提示）。
+/retroweb/
+
+# oauth21 登录授权前端仓库（根目录下那个，它自带 .git，属嵌套仓）
+# 🔴 同样必须带前导斜杠：写成 `oauth21/` 会匹配任意层级的同名目录。
+# 已拆分为独立仓库：https://github.com/yijiu2025/oauth-web（GPL-3.0）
+/oauth21/
+
+/posecraft/
+/admin/
+/poseadmin/
+/firewall/
+/phonecopy/
+
+# vault 前端已拆分为独立仓库：https://github.com/yijiu2025/vault（GPL-3.0）
+# 🔴 必须带前导斜杠：写成 `vault/` 会匹配任意层级的同名目录
+/vault/
+
+
+# --- 编辑器 / AI 工具配置 ---
+.claude
+.codebuddy
+.codegraph
+.mimocode
+.v2c
+.video_agent
+.zcode
+lefthook.yml
+
+# WorkBuddy 本地工作目录（memory 日记 / 临时文件，AI 助手本地产物，不入库）
+.workbuddy/
+.workbuddy-ai/
+
+# AI 生成的本地产物（图片 / 公众号文章 / 审查报告），不入库
+generated-images/
+articles/
+reports/
+# 截图/视觉回归工具的浏览器持久化 profile（本地生成，14MB 级别，勿入库）
+scaffold/.shots-profile/
+
+# playwright-cli 的会话快照与临时产物（含 user.yaml 的 aria 快照，本地生成）
+.playwright-cli/
+/user.yaml
+
+# Chrome CDP 直连调试的独立用户目录（本地生成，勿入库）
+.chrome-debug-profile/
+.chrome-debug-shot*.png

@@ -1,0 +1,8 @@
+{
+  "appId": "user",
+  "name": "用户中心",
+  "builtin": true,
+  "version": 1,
+  "apiSystems": ["User"],
+  "dependsOn": []
+}

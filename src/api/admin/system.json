@@ -1,0 +1,11 @@
+{
+  "name": "Admin",
+  "app_id": "admin",
+  "alias": "认证服务",
+  "prefix": "/api/admin",
+  "description": "用户管理",
+  "enabled": true,
+  "requireLogin": true,
+  "allowIps": [],
+  "allowRoles": []
+}

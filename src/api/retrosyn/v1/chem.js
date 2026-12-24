@@ -12,7 +12,7 @@ async function registerChemRoutes(fastify) {
     description: '受限物质检查与后续结构解析/表征接口',
     prefix: '/v1',
     enabled: true,
-    requireLogin: true
+    requireLogin: false
   });
 
 
@@ -21,8 +21,8 @@ async function registerChemRoutes(fastify) {
     alias: '结构解析',
     method: 'POST',
     url: '/chem/parse',
-    requireLogin: true,
-    requirePermission: P.JOB.RUN,
+    requireLogin: false,
+    config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
     handler: withFail(async (request, reply) => {
       const body = request.body || {};
       if (!body.text || String(body.text).length > 200000) throw badRequest('text 不能为空且不能超过 200KB');
@@ -40,8 +40,8 @@ async function registerChemRoutes(fastify) {
     alias: '结构绘图',
     method: 'POST',
     url: '/chem/depict',
-    requireLogin: true,
-    requirePermission: P.JOB.RUN,
+    requireLogin: false,
+    config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
     handler: withFail(async (request, reply) => {
       const body = request.body || {};
       if (!body.smiles) throw badRequest('smiles 不能为空');
@@ -62,8 +62,8 @@ async function registerChemRoutes(fastify) {
     alias: '分子描述符',
     method: 'POST',
     url: '/chem/descriptors',
-    requireLogin: true,
-    requirePermission: P.JOB.RUN,
+    requireLogin: false,
+    config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
     handler: withFail(async (request, reply) => {
       const list = Array.isArray(request.body?.smiles) ? request.body.smiles.slice(0, 50) : [];
       if (list.length === 0) throw badRequest('smiles 数组不能为空');

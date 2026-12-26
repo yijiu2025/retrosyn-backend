@@ -19,7 +19,8 @@ import { newPublicId } from '../utils/public-id.js';
 
 const HEARTBEAT_FRESH_S = 90_000;
 const LEASE_MS = 120_000;
-const MAX_ATTEMPTS = Math.max(1, Number(process.env.RETROSIN_PROVIDER_MAX_ATTEMPTS || 3));
+// 一个任务只允许被领取一次：租约超时/节点失败/释放都进入终态，不重派给其他节点
+const MAX_ATTEMPTS = Math.max(1, Number(process.env.RETROSIN_PROVIDER_MAX_ATTEMPTS || 1));
 const COOLDOWN_MS = 60_000;
 const TOKEN_ROTATE_DAYS = 90;
 const MIN_DURATION_MS = { predict: 300, search: 1000 };
@@ -180,36 +181,26 @@ function sharedModelsOf(row) {
   return list.map(m => (typeof m === 'string' ? m : m?.key)).filter(Boolean);
 }
 
-/** 超时租约懒回收：一次索引更新，无后台高频定时任务；超过最大派发次数则失败终态。 */
+/** 超时租约懒回收：一次索引更新，直接置为失败终态，绝不把同一任务重派给第二个节点。 */
 async function recoverExpiredLeases() {
   const now = new Date();
-  const base = {
-    provider: 'community',
-    status: 'dispatching',
-    leaseExpiresAt: { [Op.lt]: now }
-  };
   await jobModel().update(
     {
       status: 'failed',
-      errorCode: 'RETROSIN_DISPATCH_EXHAUSTED',
-      errorText: `节点租约超时且已超过 ${MAX_ATTEMPTS} 次派发上限`,
+      errorCode: 'RETROSIN_LEASE_EXPIRED',
+      errorText: '节点租约超时，任务终止（一个任务仅可被领取一次）',
       finishedAt: now,
       leaseId: null,
       leaseExpiresAt: null,
-      attempts: Sequelize.literal('attempts + 1')
+      rev: Sequelize.literal('rev + 1')
     },
-    { where: { ...base, attempts: { [Op.gte]: MAX_ATTEMPTS } } }
-  );
-  await jobModel().update(
     {
-      status: 'queued',
-      providerId: null,
-      leaseId: null,
-      leaseExpiresAt: null,
-      errorText: '上一节点租约超时，已自动重派',
-      attempts: Sequelize.literal('attempts + 1')
-    },
-    { where: { ...base, attempts: { [Op.lt]: MAX_ATTEMPTS } } }
+      where: {
+        provider: 'community',
+        status: 'dispatching',
+        leaseExpiresAt: { [Op.lt]: now }
+      }
+    }
   );
 }
 
@@ -247,46 +238,68 @@ async function claim(token, payload = {}) {
     where: {
       provider: 'community',
       status: 'queued',
-      attempts: { [Op.lt]: MAX_ATTEMPTS },
+      attempts: { [Op.lt]: MAX_ATTEMPTS + 1 },
+      providerId: null,
       [Op.or]: [{ leaseExpiresAt: null }, { leaseExpiresAt: { [Op.lt]: now } }]
     },
     order: [['created_at', 'ASC']],
     limit: 30
   });
-  const candidate = jobs.find(j => {
+  const candidates = jobs.filter(j => {
     const params = parseJson(j.paramsJson);
     const wanted = params.model || params.params?.model || null;
     return !wanted || shared.includes(wanted);
   });
-  if (!candidate) return empty('NO_MATCHING_JOB');
+  if (!candidates.length) return empty('NO_MATCHING_JOB');
 
-  const leaseId = newPublicId('lease');
-  candidate.status = 'dispatching';
-  candidate.providerId = row.id;
-  candidate.leaseId = leaseId;
-  candidate.leaseExpiresAt = new Date(Date.now() + LEASE_MS);
-  candidate.dispatchMode = 'pull';
-  if (!candidate.startedAt) candidate.startedAt = now;
-  candidate.attempts = (Number(candidate.attempts) || 0) + 1;
-  candidate.rev = (Number(candidate.rev) || 0) + 1;
-  await candidate.save();
-  await model().update(
-    { dailyDate: today, dailyUsed: used + 1 },
-    { where: { id: row.id } }
-  );
-  const params = parseJson(candidate.paramsJson);
-  return {
-    job: {
-      job_id: candidate.publicId,
-      kind: candidate.kind,
-      model: params.model || params.params?.model || null,
-      params: params.params || params,
-      lease_id: leaseId,
-      task_fingerprint: taskFingerprint(row, candidate),
-      max_attempts: MAX_ATTEMPTS,
-      attempt: candidate.attempts
-    }
-  };
+  // 原子占位：条件 UPDATE 由 MySQL 行锁保证只有一个节点能把 queued 改成 dispatching。
+  // 抢不到的节点 affected=0，继续试下一个候选任务，绝不出现两个节点领到同一任务。
+  for (const candidate of candidates) {
+    const leaseId = newPublicId('lease');
+    const leaseExpiresAt = new Date(Date.now() + LEASE_MS);
+    const [affected] = await jobModel().update(
+      {
+        status: 'dispatching',
+        providerId: row.id,
+        leaseId,
+        leaseExpiresAt,
+        dispatchMode: 'pull',
+        startedAt: candidate.startedAt || now,
+        attempts: (Number(candidate.attempts) || 0) + 1,
+        rev: (Number(candidate.rev) || 0) + 1
+      },
+      {
+        where: {
+          publicId: candidate.publicId,
+          status: 'queued',
+          providerId: null,
+          rev: candidate.rev,
+          attempts: (Number(candidate.attempts) || 0),
+          [Op.or]: [{ leaseExpiresAt: null }, { leaseExpiresAt: { [Op.lt]: now } }]
+        }
+      }
+    );
+    if (affected !== 1) continue;
+    await model().update(
+      { dailyDate: today, dailyUsed: used + 1 },
+      { where: { id: row.id } }
+    );
+    const params = parseJson(candidate.paramsJson);
+    const claimedAttempts = (Number(candidate.attempts) || 0) + 1;
+    return {
+      job: {
+        job_id: candidate.publicId,
+        kind: candidate.kind,
+        model: params.model || params.params?.model || null,
+        params: params.params || params,
+        lease_id: leaseId,
+        task_fingerprint: taskFingerprint(row, { ...(candidate.toJSON ? candidate.toJSON() : candidate), leaseId }),
+        max_attempts: MAX_ATTEMPTS,
+        attempt: claimedAttempts
+      }
+    };
+  }
+  return empty('NO_MATCHING_JOB');
 }
 
 async function findLeasedJob(token, providerJobId, leaseId) {
@@ -369,32 +382,32 @@ async function fail(token, providerJobId, body = {}) {
   const { row, job } = await findLeasedJob(token, providerJobId, body.lease_id);
   const durationMs = job.startedAt ? Date.now() - new Date(job.startedAt).getTime() : 0;
   const attempts = Number(job.attempts) || 1;
-  const exhausted = attempts >= MAX_ATTEMPTS;
-  job.status = exhausted ? 'failed' : 'queued';
-  job.errorCode = exhausted ? 'RETROSIN_DISPATCH_EXHAUSTED' : 'RETROSIN_PROVIDER_FAILED';
+  job.status = 'failed';
+  job.errorCode = 'RETROSIN_PROVIDER_FAILED';
   job.errorText = String(body.error || '执行失败').slice(0, 1000);
   job.providerId = null;
   job.leaseId = null;
   job.leaseExpiresAt = null;
-  if (exhausted) job.finishedAt = new Date();
+  job.finishedAt = new Date();
   job.rev = (Number(job.rev) || 0) + 1;
   await job.save();
   await writeLedger({ row, job, providerJobId, status: 'failed', durationMs, credits: 0 });
-  if (!exhausted) {
-    cooldownNode(row, `任务 ${providerJobId} 失败（第 ${attempts}/${MAX_ATTEMPTS} 次），已重派`);
-  }
-  return { ok: true, requeued: !exhausted, attempts };
+  cooldownNode(row, `任务 ${providerJobId} 执行失败，节点冷却（任务不重派）`);
+  return { ok: true, requeued: false, attempts };
 }
 
 async function release(token, providerJobId, body = {}) {
   const { job } = await findLeasedJob(token, providerJobId, body.lease_id);
-  job.status = 'queued';
+  job.status = 'failed';
+  job.errorCode = 'RETROSIN_PROVIDER_RELEASED';
+  job.errorText = String(body.reason || '节点释放任务').slice(0, 1000);
   job.providerId = null;
   job.leaseId = null;
   job.leaseExpiresAt = null;
+  job.finishedAt = new Date();
   job.rev = (job.rev || 0) + 1;
   await job.save();
-  return { ok: true };
+  return { ok: true, requeued: false };
 }
 
 // ---------------------------------------------------------------------------

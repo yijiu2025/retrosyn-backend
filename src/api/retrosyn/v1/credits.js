@@ -41,7 +41,7 @@ async function registerCreditRoutes(fastify) {
     requirePermission: P.JOB.RUN,
     handler: withFail(async (request, reply) => {
       const payload = request.body || {};
-      const cost = creditService.quoteCost(payload);
+      const cost = await creditService.quoteCost(payload);
       const balance = await creditService.balanceOf(request.state.user.userId);
       return reply.result.success('获取成功', { cost, balance, enough: balance >= cost });
     })

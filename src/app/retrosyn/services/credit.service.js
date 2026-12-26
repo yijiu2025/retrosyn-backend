@@ -15,15 +15,7 @@ import { sequelize, getModel } from '../../../framework/persistence/db/index.js'
 import { createRetrosynError, tooManyRequests } from '../utils/errors.js';
 import { newPublicId } from '../utils/public-id.js';
 import creditLog from './credit-log.service.js';
-
-/** 算力收益：0.01 分/秒（搜索 0.015 分/秒），单任务封顶 1 分，每人每日封顶 20 分 */
-const EARN_PER_SEC = Math.max(0, Number(process.env.RETROSIN_EARN_PER_SEC ?? 0.01));
-const SEARCH_EARN_WEIGHT = 1.5;
-const MAX_EARN_PER_JOB = Math.max(0, Number(process.env.RETROSIN_MAX_EARN_PER_JOB ?? 1));
-const DAILY_EARN_CAP = Math.max(0, Number(process.env.RETROSIN_EARN_DAILY_CAP ?? 20));
-
-/** 任务消耗：预测 5 分起，搜索 20 分起；产出远低于消耗，天然防倒挂 */
-const BASE_COST = { predict: 5, search: 20 };
+import creditConfig from './credit-config.service.js';
 
 /** 进程内一次性回填标记；定时对账始终强制校验全量账户 */
 let poolsBackfilled = false;
@@ -51,25 +43,26 @@ function clampInt(value, min, max, fallback) {
   return Math.min(max, Math.max(min, Math.trunc(n)));
 }
 
-/** 任务报价：服务端计算，前端只展示 /credits/quote 返回值，绝不信任客户端传来的积分 */
-function quoteCost(payload = {}) {
+/** 任务报价：服务端按后台配置计算，前端只展示 /credits/quote 返回值，绝不信任客户端传来的积分 */
+async function quoteCost(payload = {}) {
+  const cfg = await creditConfig.values();
   const kind = payload.kind === 'search' ? 'search' : 'predict';
-  let cost = BASE_COST[kind];
+  let cost = cfg[kind === 'search' ? 'base_cost_search' : 'base_cost_predict'];
   if (kind === 'predict') {
     const n = clampInt(payload.num_results ?? payload.n ?? 1, 1, 20, 1);
-    cost += (n - 1) * 1;
+    cost += (n - 1) * cfg.predict_extra_per_result;
   } else {
     // 多步 / 多路线 / 高调用量 / 长时限按阶梯累加，参数集中在合理区间防止绕过高消耗
     const depth = clampInt(payload.max_depth ?? 6, 1, 12, 6);
     const routes = clampInt(payload.max_routes ?? 5, 1, 20, 5);
     const calls = clampInt(payload.max_calls ?? 100, 1, 10000, 100);
     const timeLimit = clampInt(payload.time_limit ?? 60, 1, 600, 60);
-    cost += (depth - 1) * 2;
-    cost += (routes - 1) * 1.5;
-    cost += Math.ceil(calls / 100) * 2;
-    cost += Math.ceil(timeLimit / 60) * 2;
-    if (payload.search_backend === 'cli') cost += 5;
-    if (payload.use_forward_filter) cost += 3;
+    cost += (depth - 1) * cfg.search_depth_step;
+    cost += (routes - 1) * cfg.search_route_step;
+    cost += Math.ceil(calls / 100) * cfg.search_calls_step;
+    cost += Math.ceil(timeLimit / 60) * cfg.search_time_step;
+    if (payload.search_backend === 'cli') cost += cfg.search_cli_surcharge;
+    if (payload.use_forward_filter) cost += cfg.search_forward_surcharge;
   }
   return round2(cost);
 }
@@ -417,7 +410,7 @@ async function applyDelta({
 
 /** 提交任务前预扣积分 */
 async function spendForJob(userId, payload, publicId) {
-  const cost = quoteCost(payload);
+  const cost = await quoteCost(payload);
   if (cost <= 0) return { cost: 0, balance: await balanceOf(userId) };
   const res = await applyDelta({
     userId,
@@ -448,9 +441,10 @@ async function refundForJob({ userId, jobId, publicId, cost, reason = '' }) {
 
 /** 管理员充值：唯一可增发积分的入口，单独计入购买池，必须携带操作者 user_id 便于审计 */
 async function topup({ userId, amount, operatorUserId, note = '' }) {
+  const cfg = await creditConfig.values();
   const value = round2(amount);
-  if (value <= 0 || value > 100000) {
-    throw createRetrosynError('RETROSIN_CREDIT_AMOUNT_INVALID', '充值积分须在 (0, 100000] 范围内', 400);
+  if (value <= 0 || value > cfg.max_topup_single) {
+    throw createRetrosynError('RETROSIN_CREDIT_AMOUNT_INVALID', `充值积分须在 (0, ${cfg.max_topup_single}] 范围内`, 400);
   }
   const res = await applyDelta({
     userId,
@@ -480,9 +474,10 @@ async function earnFromCompute({ ownerUserId, job, durationMs, providerJobId }) 
   if (!Number.isFinite(earnOwner) || earnOwner <= 0) return 0;
   if (earnOwner === consumer) return 0; // 自用任务不结算算力积分，杜绝自建闭环刷分
 
+  const cfg = await creditConfig.values();
   const seconds = Math.max(0, toNum(durationMs) / 1000);
-  const weight = job.kind === 'search' ? SEARCH_EARN_WEIGHT : 1;
-  let earn = Math.min(MAX_EARN_PER_JOB, round2(seconds * EARN_PER_SEC * weight));
+  const weight = job.kind === 'search' ? cfg.search_earn_weight : 1;
+  let earn = Math.min(cfg.max_earn_per_job, round2(seconds * cfg.earn_per_sec * weight));
   if (earn <= 0) return 0;
 
   const res = await applyDelta({
@@ -494,7 +489,7 @@ async function earnFromCompute({ ownerUserId, job, durationMs, providerJobId }) 
     providerJobId,
     idempotencyKey: `earn:${job.publicId}`,
     note: `算力收益 ${job.kind} ${job.publicId}`,
-    dailyEarnCap: DAILY_EARN_CAP
+    dailyEarnCap: cfg.daily_earn_cap
   });
   return res.delta;
 }
@@ -502,21 +497,25 @@ async function earnFromCompute({ ownerUserId, job, durationMs, providerJobId }) 
 async function summary(userId) {
   await ensurePoolConsistency(userId);
   const uid = Number(userId);
-  const account = await accountRow(uid);
-  const items = await ledgerModel().findAll({
-    where: { userId: uid },
-    order: [['created_at', 'DESC']],
-    limit: 50
-  });
+  const [account, items, cfg] = await Promise.all([
+    accountRow(uid),
+    ledgerModel().findAll({
+      where: { userId: uid },
+      order: [['created_at', 'DESC']],
+      limit: 50
+    }),
+    creditConfig.values()
+  ]);
   return {
     balance: round2(account?.balance || 0),
     earnBalance: round2(account?.earnBalance || 0),
     purchasedBalance: round2(account?.purchasedBalance || 0),
-    earnPerSec: EARN_PER_SEC,
-    searchEarnWeight: SEARCH_EARN_WEIGHT,
-    maxEarnPerJob: MAX_EARN_PER_JOB,
-    dailyEarnCap: DAILY_EARN_CAP,
-    baseCost: BASE_COST,
+    earnPerSec: cfg.earn_per_sec,
+    searchEarnWeight: cfg.search_earn_weight,
+    maxEarnPerJob: cfg.max_earn_per_job,
+    dailyEarnCap: cfg.daily_earn_cap,
+    baseCost: { predict: cfg.base_cost_predict, search: cfg.base_cost_search },
+    configValues: cfg,
     recent: items.map(i => ({
       publicId: i.publicId,
       delta: toNum(i.delta),

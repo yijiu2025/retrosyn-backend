@@ -23,6 +23,7 @@ import adminOverviewService from '../../../app/retrosyn/services/admin-overview.
 import { withFail } from '../../../app/admin/utils/respond.js';
 import { getPermissions } from '../../../framework/security/auth/permission/perm-cache.js';
 import { isWildcardMatch } from '../../../framework/security/auth/permission/wildcard-match.js';
+import { hasRetrosynAdminConfig } from './retrosyn-credits.js';
 
 /** 独立权限码：属于 retrosyn 命名空间，与 admin:* 分离 */
 const RETROSYN_ADMIN_READ = 'retrosyn:admin:read';
@@ -62,7 +63,8 @@ async function registerRetrosynOverviewRoutes(fastify) {
     requireLogin: true,
     handler: withFail(async (request, reply) => {
       const allowed = await hasRetrosynAdminRead(request.state.user);
-      return reply.result.success('获取成功', { allowed });
+      const canConfig = await hasRetrosynAdminConfig(request.state.user);
+      return reply.result.success('获取成功', { allowed, canConfig });
     })
   });
 

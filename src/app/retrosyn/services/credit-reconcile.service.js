@@ -19,10 +19,10 @@ import { Op } from 'sequelize';
 import { getModel } from '../../../framework/persistence/db/index.js';
 import { newPublicId } from '../utils/public-id.js';
 import creditService from './credit.service.js';
+import creditConfig from './credit-config.service.js';
 import creditLog from './credit-log.service.js';
 
 const TOLERANCE = 0.01;
-const MAX_EARN_SPEND_RATIO = Math.max(0, Number(process.env.RETROSIN_CREDIT_MAX_EARN_SPEND_RATIO ?? 1));
 const TOPUP_ALERT_AMOUNT = Math.max(1, Number(process.env.RETROSIN_CREDIT_TOPUP_ALERT_AMOUNT ?? 10000));
 const MAX_DETAIL_ANOMALIES = 40;
 const MAX_CONTINUITY_ROWS = 200_000;
@@ -203,14 +203,16 @@ async function reconcile({ persist = true } = {}) {
     });
   }
 
-  // 防倒挂：算力产出必须小于总消耗（充值池单独统计，不参与此指标）
+  // 防倒挂：算力产出必须小于总消耗（充值池单独统计，不参与此指标），阈值取后台配置
+  const cfg = await creditConfig.values();
+  const maxEarnSpendRatio = cfg.max_earn_spend_ratio;
   const ratio = totals.spend > 0 ? round2(totals.earn / totals.spend) : (totals.earn > 0 ? 999 : 0);
-  if (totals.earn > round2(totals.spend * MAX_EARN_SPEND_RATIO)) {
+  if (totals.earn > round2(totals.spend * maxEarnSpendRatio)) {
     addAnomaly('error', 'EARN_EXCEEDS_SPEND', {
       totalEarn: totals.earn,
       totalSpend: totals.spend,
       ratio,
-      maxRatio: MAX_EARN_SPEND_RATIO
+      maxRatio: maxEarnSpendRatio
     });
   }
 
@@ -221,7 +223,7 @@ async function reconcile({ persist = true } = {}) {
     checkedAt: new Date().toISOString(),
     durationMs: Date.now() - t0,
     tolerance: TOLERANCE,
-    maxEarnSpendRatio: MAX_EARN_SPEND_RATIO,
+    maxEarnSpendRatio,
     accountCount: accounts.length,
     ledgerCount: ledgerRows.length,
     continuityChecked: continuityEnabled,
@@ -309,8 +311,11 @@ async function history(limit = 20) {
     balanceDelta: toNum(r.balanceDelta),
     earnPoolDelta: toNum(r.earnPoolDelta),
     purchasedPoolDelta: toNum(r.purchasedPoolDelta),
+    conservationDelta: round2(toNum(r.totalEarn) + toNum(r.totalTopup) + toNum(r.totalRefund) - toNum(r.totalSpend) - toNum(r.totalBalance)),
+    earnToSpendRatio: toNum(r.totalSpend) > 0 ? round2(toNum(r.totalEarn) / toNum(r.totalSpend)) : (toNum(r.totalEarn) > 0 ? 999 : 0),
     anomalyCount: r.anomalyCount,
     anomalies: r.anomaliesJson,
+    checkedAt: r.createdAt,
     createdAt: r.createdAt
   }));
 }

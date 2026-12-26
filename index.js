@@ -4,8 +4,6 @@
  *
  * @author yijiu2025
  * @since 2026-07-22
- *
- * 生产部署：由 GitHub push Webhook 按 commit SHA 触发同步。
  */
 
 import { config as dotenvConfig } from 'dotenv';
@@ -58,7 +56,9 @@ const start = async () => {
 
   const rawPort = parseInt(process.env.PORT || '3000', 10);
   const PORT = rawPort > 0 && rawPort <= 65535 ? rawPort : 3000;
-  const addr = await app.listen({ port: PORT, host: '0.0.0.0' });
+  // 生产环境由 Nginx 前置时可通过 HOST=127.0.0.1 仅监听回环；未设置时保持原行为
+  const HOST = process.env.HOST?.trim() || '0.0.0.0';
+  const addr = await app.listen({ port: PORT, host: HOST });
 
   log.always(`🚀 [Server] ${C.cyan}${addr}${C.reset}`);
 

@@ -4,6 +4,7 @@ import { newPublicId } from '../utils/public-id.js';
 import { assertNotRestricted } from './restricted.service.js';
 import { requestInfer } from './inference-client.js';
 import entitlement from './entitlement.service.js';
+import creditService from './credit.service.js';
 
 function cleanJob(row) {
   return row.toJSON ? row.toJSON() : row;
@@ -67,24 +68,35 @@ class JobService {
       throw createRetrosynError('RETROSIN_CONTRIBUTION_REQUIRED', gate.reason || '需要贡献算力后使用该服务', 403);
     }
 
+    // 先按服务端报价预扣积分，余额不足直接拒绝（402），不创建作业
+    const publicId = newPublicId('job');
+    const { cost } = await creditService.spendForJob(user.userId, { ...payload, kind }, publicId);
     const saveResult = Boolean(payload.saveResult);
-    const row = await this.model().create({
-      publicId: newPublicId('job'),
-      userId: user.userId,
-      kind,
-      provider,
-      status: 'queued',
-      // 不落盘用户数据：参数与结果默认只用于调度/直返，用户确认保存时才写库
-      paramsJson: saveResult ? payload : { model: payload.model || null, saveResult: false },
-      attempts: 1,
-      rev: 1
-    });
+    let row;
+    try {
+      row = await this.model().create({
+        publicId,
+        userId: user.userId,
+        kind,
+        provider,
+        status: 'queued',
+        // 不落盘用户数据：参数与结果默认只用于调度/直返，用户确认保存时才写库
+        paramsJson: saveResult ? payload : { model: payload.model || null, saveResult: false },
+        creditCost: cost,
+        creditRefunded: false,
+        attempts: 1,
+        rev: 1
+      });
+    } catch (err) {
+      await creditService.refundForJob({ userId: user.userId, jobId: null, publicId, cost, reason: '作业创建失败' });
+      throw err;
+    }
 
     // 社区作业：入队等待贡献算力的节点通过 /provider/claim 领走
     if (provider === 'community') {
       row.paramsJson = { ...payload, saveResult: true };
       await row.save();
-      return cleanJob(row);
+      return { ...cleanJob(row), creditCost: cost };
     }
 
     try {
@@ -103,9 +115,11 @@ class JobService {
       row.errorCode = err.code || 'RETROSIN_INFER_ERROR';
       row.errorText = err.message;
       row.finishedAt = new Date();
+      await creditService.refundForJob({ userId: user.userId, jobId: row.id, publicId, cost, reason: '推理服务不可用' });
+      row.creditRefunded = true;
       await row.save();
     }
-    return cleanJob(row);
+    return { ...cleanJob(row), creditCost: cost };
   }
 
   async cancel(user, publicId) {
@@ -123,6 +137,10 @@ class JobService {
     }
     row.status = 'cancelled';
     row.finishedAt = new Date();
+    if (creditService.toNum(row.creditCost) > 0 && !row.creditRefunded) {
+      await creditService.refundForJob({ userId: user.userId, jobId: row.id, publicId: row.publicId, cost: row.creditCost, reason: '用户取消' });
+      row.creditRefunded = true;
+    }
     await row.save();
     return cleanJob(row);
   }

@@ -12,18 +12,64 @@
  * 贡献分只由图 1（result）计，失败/释放不计分。
  */
 import crypto from 'node:crypto';
-import { Op, Sequelize } from 'sequelize';
+import { Op } from 'sequelize';
 import { getModel } from '../../../framework/persistence/db/index.js';
 import { badRequest, forbidden, notFound } from '../utils/errors.js';
 import { newPublicId } from '../utils/public-id.js';
+import creditService from './credit.service.js';
 
 const HEARTBEAT_FRESH_S = 90_000;
 const LEASE_MS = 120_000;
-// 一个任务只允许被领取一次：租约超时/节点失败/释放都进入终态，不重派给其他节点
-const MAX_ATTEMPTS = Math.max(1, Number(process.env.RETROSIN_PROVIDER_MAX_ATTEMPTS || 1));
+// 同一任务最多领取次数：默认 2（首次 + 一次基础设施故障重派），同一时刻仍只被一个节点持有
+const MAX_ATTEMPTS = Math.max(1, Number(process.env.RETROSIN_PROVIDER_MAX_ATTEMPTS || 2));
+const RETRY_DELAY_MS = Math.max(0, Number(process.env.RETROSIN_PROVIDER_RETRY_DELAY_MS || 10_000));
 const COOLDOWN_MS = 60_000;
 const TOKEN_ROTATE_DAYS = 90;
 const MIN_DURATION_MS = { predict: 300, search: 1000 };
+
+// 可回队的瞬时故障码（节点/网络/设备侧）；任务本身错误一律不在此列
+const RETRIABLE_ERROR_CODES = new Set([
+  'RETROSIN_LEASE_EXPIRED',
+  'RETROSIN_PROVIDER_RELEASED',
+  'RETROSIN_NODE_OFFLINE',
+  'RETROSIN_DEVICE_ERROR',
+  'RETROSIN_WORKER_OOM',
+  'RETROSIN_INFER_TIMEOUT',
+  'RETROSIN_PREEMPTED'
+]);
+const DETERMINISTIC_HINT = /invalid|illegal|restricted|unsupported|not found|bad request|parse|参数|非法|受限|不支持|解析失败|smiles/i;
+const TRANSIENT_HINT = /timeout|oom|out of memory|memory|terminated|cuda|device|gpu|network|connection|disconnect|worker|超时|内存|设备|断连|抢占/i;
+
+/** 失败原因分流：仅显式可重试码/标志或明确瞬时故障特征才回队，未知错误保守终止 */
+function isRetriableFailure(body = {}, fallbackCode = '') {
+  if (body.retriable === true || body.retriable === 'true') return true;
+  if (body.retriable === false || body.retriable === 'false') return false;
+  const code = String(body.error_code || body.errorCode || fallbackCode || '').toUpperCase();
+  if (RETRIABLE_ERROR_CODES.has(code)) return true;
+  if (
+    code.startsWith('RETROSIN_INVALID_') ||
+    ['BAD_REQUEST', 'MODEL_NOT_READY', 'INVALID_TASK', 'INVALID_SMILES', 'RESTRICTED'].includes(code)
+  ) return false;
+  const text = String(body.error || body.reason || '');
+  if (DETERMINISTIC_HINT.test(text)) return false;
+  return TRANSIENT_HINT.test(text);
+}
+
+/** 构造回队更新：清除租约、退避、排除原节点，等待下一次 claim */
+function requeuePatch(job, reason) {
+  return {
+    status: 'queued',
+    providerId: null,
+    lastProviderId: job.providerId || null,
+    leaseId: null,
+    leaseExpiresAt: null,
+    nextAttemptAt: new Date(Date.now() + RETRY_DELAY_MS),
+    errorCode: null,
+    errorText: String(reason || '').slice(0, 500),
+    finishedAt: null,
+    rev: (Number(job.rev) || 0) + 1
+  };
+}
 
 function hashToken(plain) {
   return crypto.createHash('sha256').update(String(plain || '')).digest('hex');
@@ -181,27 +227,36 @@ function sharedModelsOf(row) {
   return list.map(m => (typeof m === 'string' ? m : m?.key)).filter(Boolean);
 }
 
-/** 超时租约懒回收：一次索引更新，直接置为失败终态，绝不把同一任务重派给第二个节点。 */
+/** 超时租约懒回收：视作基础设施故障，退避后回队一次；超过领取上限则置终态。 */
 async function recoverExpiredLeases() {
   const now = new Date();
-  await jobModel().update(
-    {
-      status: 'failed',
-      errorCode: 'RETROSIN_LEASE_EXPIRED',
-      errorText: '节点租约超时，任务终止（一个任务仅可被领取一次）',
-      finishedAt: now,
-      leaseId: null,
-      leaseExpiresAt: null,
-      rev: Sequelize.literal('rev + 1')
+  const expired = await jobModel().findAll({
+    where: {
+      provider: 'community',
+      status: 'dispatching',
+      leaseExpiresAt: { [Op.lt]: now }
     },
-    {
-      where: {
-        provider: 'community',
-        status: 'dispatching',
-        leaseExpiresAt: { [Op.lt]: now }
-      }
-    }
-  );
+    limit: 50
+  });
+  for (const job of expired) {
+    const attempts = Number(job.attempts) || 1;
+    const patch = attempts <= MAX_ATTEMPTS
+      ? requeuePatch(job, '上一节点租约超时，已退避回队')
+      : {
+          status: 'failed',
+          errorCode: 'RETROSIN_LEASE_EXPIRED',
+          errorText: '节点租约超时，且已达重派上限，任务终止',
+          finishedAt: now,
+          providerId: null,
+          leaseId: null,
+          leaseExpiresAt: null,
+          rev: (Number(job.rev) || 0) + 1
+        };
+    await jobModel().update(patch, {
+      where: { id: job.id, status: 'dispatching', leaseId: job.leaseId }
+    });
+    if (patch.status === 'failed') await maybeRefund(job, '租约超时且重派耗尽');
+  }
 }
 
 async function claim(token, payload = {}) {
@@ -238,9 +293,13 @@ async function claim(token, payload = {}) {
     where: {
       provider: 'community',
       status: 'queued',
-      attempts: { [Op.lt]: MAX_ATTEMPTS + 1 },
+      attempts: { [Op.lte]: MAX_ATTEMPTS },
       providerId: null,
-      [Op.or]: [{ leaseExpiresAt: null }, { leaseExpiresAt: { [Op.lt]: now } }]
+      [Op.or]: [{ nextAttemptAt: null }, { nextAttemptAt: { [Op.lte]: now } }],
+      [Op.and]: [
+        { [Op.or]: [{ leaseExpiresAt: null }, { leaseExpiresAt: { [Op.lt]: now } }] },
+        { [Op.or]: [{ lastProviderId: null }, { lastProviderId: { [Op.ne]: row.id } }] }
+      ]
     },
     order: [['created_at', 'ASC']],
     limit: 30
@@ -261,8 +320,10 @@ async function claim(token, payload = {}) {
       {
         status: 'dispatching',
         providerId: row.id,
+        lastProviderId: row.id,
         leaseId,
         leaseExpiresAt,
+        nextAttemptAt: null,
         dispatchMode: 'pull',
         startedAt: candidate.startedAt || now,
         attempts: (Number(candidate.attempts) || 0) + 1,
@@ -275,7 +336,11 @@ async function claim(token, payload = {}) {
           providerId: null,
           rev: candidate.rev,
           attempts: (Number(candidate.attempts) || 0),
-          [Op.or]: [{ leaseExpiresAt: null }, { leaseExpiresAt: { [Op.lt]: now } }]
+          [Op.and]: [
+            { [Op.or]: [{ leaseExpiresAt: null }, { leaseExpiresAt: { [Op.lt]: now } }] },
+            { [Op.or]: [{ nextAttemptAt: null }, { nextAttemptAt: { [Op.lte]: now } }] },
+            { [Op.or]: [{ lastProviderId: null }, { lastProviderId: { [Op.ne]: row.id } }] }
+          ]
         }
       }
     );
@@ -295,7 +360,7 @@ async function claim(token, payload = {}) {
         lease_id: leaseId,
         task_fingerprint: taskFingerprint(row, { ...(candidate.toJSON ? candidate.toJSON() : candidate), leaseId }),
         max_attempts: MAX_ATTEMPTS,
-        attempt: claimedAttempts
+        attempt: Math.max(1, claimedAttempts - 1)
       }
     };
   }
@@ -319,10 +384,20 @@ async function progress(token, providerJobId, body = {}) {
   return { ok: true };
 }
 
-function creditsFor(job, durationMs) {
-  const seconds = Math.max(1, Number(durationMs || 0) / 1000);
-  const weight = job.kind === 'search' ? 2 : 1;
-  return Math.round((seconds / 10) * weight * 100) / 100;
+/** 终态失败时按规则退费（仅基础设施故障，且仅一次） */
+async function maybeRefund(job, reason) {
+  if (!job.userId || creditService.toNum(job.creditCost) <= 0 || job.creditRefunded) return;
+  const res = await creditService.refundForJob({
+    userId: job.userId,
+    jobId: job.id,
+    publicId: job.publicId,
+    cost: job.creditCost,
+    reason
+  });
+  if (res.refunded) {
+    job.creditRefunded = true;
+    await job.save();
+  }
 }
 
 async function writeLedger({ row, job, providerJobId, status, durationMs = 0, credits = 0, modelName = '' }) {
@@ -345,11 +420,11 @@ async function writeLedger({ row, job, providerJobId, status, durationMs = 0, cr
 async function result(token, providerJobId, body = {}) {
   const { row, job } = await findLeasedJob(token, providerJobId, body.lease_id);
   const expected = taskFingerprint(row, job);
-  if (body.task_fingerprint && String(body.task_fingerprint) !== expected) {
-    throw forbidden('任务指纹不匹配（疑似重放或伪造结果）');
+  if (String(body.task_fingerprint || '') !== expected) {
+    throw forbidden('任务指纹缺失或不匹配（疑似重放或伪造结果）');
   }
   if (!validResultFor(job, body.result)) {
-    throw badRequest('结果结构不合法：predict 需含 results，search 需含 routes');
+    throw badRequest('结果结构不合法：predict 需含 results/reactions，search 需含 routes');
   }
   const durationMs = job.startedAt ? Date.now() - new Date(job.startedAt).getTime() : 0;
   const minMs = MIN_DURATION_MS[job.kind] || 200;
@@ -361,13 +436,25 @@ async function result(token, providerJobId, body = {}) {
   job.leaseExpiresAt = null;
   job.rev = (Number(job.rev) || 0) + 1;
   await job.save();
+  let earned = 0;
+  if (!suspicious) {
+    earned = await creditService.earnFromCompute({
+      ownerUserId: row.ownerUserId,
+      job,
+      durationMs,
+      providerJobId
+    }).catch((err) => {
+      console.warn(`[provider] 积分结算失败 ${job.publicId}：${err.message}`);
+      return 0;
+    });
+  }
   await writeLedger({
     row,
     job,
     providerJobId,
     status: suspicious ? 'suspicious' : 'done',
     durationMs,
-    credits: suspicious ? 0 : creditsFor(job, durationMs),
+    credits: earned,
     modelName: body.result?.model
   });
   if (suspicious) {
@@ -375,16 +462,29 @@ async function result(token, providerJobId, body = {}) {
     return { ok: true, credited: false, reason: 'DURATION_BELOW_MIN' };
   }
   await model().update({ cooldownUntil: null }, { where: { id: row.id } });
-  return { ok: true, credited: true };
+  return { ok: true, credited: earned > 0, earned_credits: earned };
 }
 
 async function fail(token, providerJobId, body = {}) {
   const { row, job } = await findLeasedJob(token, providerJobId, body.lease_id);
   const durationMs = job.startedAt ? Date.now() - new Date(job.startedAt).getTime() : 0;
   const attempts = Number(job.attempts) || 1;
+  const retriable = isRetriableFailure(body);
+  const errorText = String(body.error || '执行失败').slice(0, 1000);
+  const willRequeue = retriable && attempts <= MAX_ATTEMPTS;
+
+  if (willRequeue) {
+    Object.assign(job, requeuePatch(job, errorText));
+    await job.save();
+    cooldownNode(row, `任务 ${providerJobId} 基础设施失败，退避 ${RETRY_DELAY_MS / 1000}s 后回队`);
+    return { ok: true, requeued: true, attempts };
+  }
+
+  const code = String(body.error_code || body.errorCode || '').toUpperCase() ||
+    (retriable ? 'RETROSIN_RETRY_EXHAUSTED' : 'RETROSIN_INVALID_TASK');
   job.status = 'failed';
-  job.errorCode = 'RETROSIN_PROVIDER_FAILED';
-  job.errorText = String(body.error || '执行失败').slice(0, 1000);
+  job.errorCode = code.slice(0, 64);
+  job.errorText = errorText;
   job.providerId = null;
   job.leaseId = null;
   job.leaseExpiresAt = null;
@@ -392,22 +492,32 @@ async function fail(token, providerJobId, body = {}) {
   job.rev = (Number(job.rev) || 0) + 1;
   await job.save();
   await writeLedger({ row, job, providerJobId, status: 'failed', durationMs, credits: 0 });
-  cooldownNode(row, `任务 ${providerJobId} 执行失败，节点冷却（任务不重派）`);
-  return { ok: true, requeued: false, attempts };
+  if (retriable) await maybeRefund(job, '多次故障后终止');
+  cooldownNode(row, `任务 ${providerJobId} ${retriable ? '重派耗尽' : '任务本身错误'}，不回队`);
+  return { ok: true, requeued: false, attempts, error_code: job.errorCode };
 }
 
 async function release(token, providerJobId, body = {}) {
-  const { job } = await findLeasedJob(token, providerJobId, body.lease_id);
+  const { row, job } = await findLeasedJob(token, providerJobId, body.lease_id);
+  const attempts = Number(job.attempts) || 1;
+  const reason = String(body.reason || '节点释放任务').slice(0, 1000);
+  if (attempts <= MAX_ATTEMPTS) {
+    Object.assign(job, requeuePatch(job, reason));
+    await job.save();
+    cooldownNode(row, `节点释放任务 ${providerJobId}，退避后回队`);
+    return { ok: true, requeued: true, attempts };
+  }
   job.status = 'failed';
-  job.errorCode = 'RETROSIN_PROVIDER_RELEASED';
-  job.errorText = String(body.reason || '节点释放任务').slice(0, 1000);
+  job.errorCode = 'RETROSIN_RETRY_EXHAUSTED';
+  job.errorText = reason;
   job.providerId = null;
   job.leaseId = null;
   job.leaseExpiresAt = null;
   job.finishedAt = new Date();
-  job.rev = (job.rev || 0) + 1;
+  job.rev = (Number(job.rev) || 0) + 1;
   await job.save();
-  return { ok: true, requeued: false };
+  await maybeRefund(job, '释放后重派耗尽');
+  return { ok: true, requeued: false, attempts };
 }
 
 // ---------------------------------------------------------------------------
@@ -455,6 +565,8 @@ async function isContributor(userId, options = {}) {
   if (options.model && info.sharedModels.includes(options.model)) return true;
   return false;
 }
+
+export { isRetriableFailure, MAX_ATTEMPTS, RETRY_DELAY_MS };
 
 export default {
   hashToken,

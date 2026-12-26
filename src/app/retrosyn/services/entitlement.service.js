@@ -8,7 +8,7 @@
  * 受限能力可用 `RETROSIN_GATED_FEATURES` 覆盖，逗号分隔：
  *   forward,use_forward_filter,search_backend_cli,long_time_limit,community_dispatch
  */
-import providerService from './provider.service.js';
+import creditService from './credit.service.js';
 
 const DEFAULT_GATED = ['forward', 'use_forward_filter', 'search_backend_cli', 'long_time_limit', 'community_dispatch'];
 
@@ -48,14 +48,16 @@ async function check(user, params = {}, context = {}) {
   const allowedSet = new Set(gatedFeatures());
   const needed = features.filter(f => allowedSet.has(f));
   if (!needed.length) return { allowed: true, gated: true, features };
-  const ok = await providerService.isContributor(user?.userId);
-  if (ok) return { allowed: true, gated: true, features: needed };
+  const balance = await creditService.balanceOf(user?.userId);
+  const minCredits = Number(process.env.RETROSIN_CONTRIBUTION_MIN_CREDITS ?? 10);
+  if (balance >= minCredits) return { allowed: true, gated: true, features: needed };
   return {
     allowed: false,
     gated: true,
     features: needed,
-    minCredits: Number(process.env.RETROSIN_CONTRIBUTION_MIN_CREDITS ?? 10),
-    reason: '该服务需要贡献算力后解锁：请在「算力节点」中注册并共享你的模型，完成社区任务累计贡献分'
+    minCredits,
+    balance,
+    reason: `该服务需要至少 ${minCredits} 积分：提供算力完成任务获取积分，或由管理员充值`
   };
 }
 

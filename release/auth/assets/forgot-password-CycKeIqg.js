@@ -1,0 +1,1 @@
+import{E as e,P as t,W as n}from"./form-vendor-Z0z6zsef.js";import{t as r}from"./StandardForgot-DdMVOUCr.js";var i=t({__name:`index`,setup(t){return(t,i)=>(n(),e(r,{device:`tablet`}))}});export{i as default};

@@ -42,6 +42,7 @@ const RETROSYN_PERMISSIONS = createPermissionRegistry('retrosyn', 'RetroSyn 有�
     CREATE: { code: 'retrosyn:share:create', label: '创建分享', type: 'write' }
   },
   ADMIN: {
+    READ: { code: 'retrosyn:admin:read', label: '查看 RetroSyn 管理看板（节点/队列/用户/模型）', type: 'read' },
     MODEL: { code: 'retrosyn:admin:model', label: '加载/切换/卸载模型', type: 'write' },
     CONFIG: { code: 'retrosyn:admin:config', label: '管理应用配置', type: 'write' }
   },

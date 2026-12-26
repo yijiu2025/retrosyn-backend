@@ -1,0 +1,1 @@
+import{aJ as a}from"./main-BDskIsM4.js";import{f as t,g as c,h as s,B as o,_ as n}from"./_plugin-vue_export-helper-DByZRaas.js";const d={class:"device-view-alias","data-mauth-view":"pocket"},r=t({__name:"index",props:{ctx:{}},setup(e){return(_,i)=>(c(),s("div",d,[o(a,{ctx:e.ctx},null,8,["ctx"])]))}}),x=n(r,[["__scopeId","data-v-adaa6de7"]]);export{x as default};

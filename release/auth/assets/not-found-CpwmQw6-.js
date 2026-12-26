@@ -1,0 +1,1 @@
+import{E as e,O as t,P as n,W as r,Y as i,pt as a}from"./form-vendor-Z0z6zsef.js";import{v as o,y as s}from"./index-BJVYURae.js";var c={class:`not-found-dispatcher-wrapper`},l=o(n({__name:`index`,setup(n){let o=s.useDevicePage(`not-found`);return(n,s)=>(r(),t(`div`,c,[(r(),e(i(a(o))))]))}}),[[`__scopeId`,`data-v-899c12bb`]]);export{l as default};

@@ -1,0 +1,1 @@
+import{u as a,z as s,c as u,A as l}from"./_plugin-vue_export-helper-DByZRaas.js";function p(){const{t}=a(),e=u(()=>l());function o(n){s(n)}function c(){o(e.value==="zh-CN"?"en-US":"zh-CN")}return{t,locale:e,setLocale:o,toggle:c}}export{p as u};

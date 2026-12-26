@@ -34,6 +34,22 @@ function parseJson(value, fallback) {
   }
 }
 
+/**
+ * provider_agent 上报的 modelsJson 是对象（含 registered_models / shared_models / hardware），
+ * 模型项形如 { key, label, ... }；兼容早期字符串数组与 { name/model/id } 形状。
+ */
+function reportedModelKeys(modelsJson) {
+  const obj = parseJson(modelsJson, {});
+  const list = Array.isArray(obj)
+    ? obj
+    : (Array.isArray(obj.shared_models) ? obj.shared_models
+      : (Array.isArray(obj.registered_models) ? obj.registered_models : []));
+  return list
+    .map(item => (typeof item === 'string' ? item : (item?.key || item?.name || item?.model || item?.id || '')))
+    .map(String)
+    .filter(Boolean);
+}
+
 async function overview() {
   const [
     providerRows,
@@ -132,7 +148,7 @@ async function overview() {
       online: Boolean(p.lastHeartbeatAt) && now - heartbeatMs <= HEARTBEAT_FRESH_MS,
       sharedEnabled: Boolean(p.sharedEnabled),
       idleOnly: Boolean(p.idleOnly),
-      models: parseJson(p.modelsJson, []),
+      models: reportedModelKeys(p.modelsJson),
       maxConcurrency: p.maxConcurrency,
       protocolVersion: p.protocolVersion,
       lastHeartbeatAt: p.lastHeartbeatAt,
@@ -175,10 +191,7 @@ async function overview() {
 
   const reportedModels = new Set();
   for (const p of providers) {
-    for (const m of Array.isArray(p.models) ? p.models : []) {
-      const name = typeof m === 'string' ? m : (m?.name || m?.model || m?.id);
-      if (name) reportedModels.add(String(name));
-    }
+    for (const name of p.models) reportedModels.add(String(name));
   }
 
   // 成功/失败数由 ORM 的 (model, status) 分组结果汇总，不拉全量账本

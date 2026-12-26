@@ -53,7 +53,7 @@ function cooldownNode(row, reason) {
 function validResultFor(job, result) {
   if (!result || typeof result !== 'object' || Array.isArray(result)) return false;
   if (job.kind === 'search') return Array.isArray(result.routes);
-  if (job.kind === 'predict') return Array.isArray(result.results) || Array.isArray(result.routes);
+  if (job.kind === 'predict') return Array.isArray(result.results) || Array.isArray(result.routes) || Array.isArray(result.reactions);
   return true;
 }
 

@@ -4,6 +4,8 @@
  *
  * @author yijiu2025
  * @since 2026-07-22
+ *
+ * 生产部署：由 GitHub push Webhook 按 commit SHA 触发同步。
  */
 
 import { config as dotenvConfig } from 'dotenv';

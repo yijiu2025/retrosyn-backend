@@ -5,7 +5,7 @@
  * 快照落 retrosyn_credit_reconcile，异常写 retrosyn_credit_event 告警并输出 error 日志。
  * 调度器自带周期分布式锁，多实例下每小时全集群只执行一次。
  */
-import creditReconcileService from '../../../app/retrosyn/services/credit-reconcile.service.js';
+import creditReconcileService from '../../../../app/retrosyn/services/credit-reconcile.service.js';
 import { createLogger } from '../../../support/log/index.js';
 
 const log = createLogger('framework.scheduler.tasks.retrosyn-credit-reconcile');

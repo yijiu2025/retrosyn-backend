@@ -95,7 +95,8 @@ async function registerChemRoutes(fastify) {
         buffer,
         mimetype: file.mimetype,
         filename: file.filename || 'image.jpg',
-        timeoutMs: 60000
+        timeoutMs: 60000,
+        externalUid: String(request.state.user?.uid || '')
       });
       return reply.result.success('识别完成', data);
     })

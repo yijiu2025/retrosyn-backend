@@ -50,6 +50,18 @@ async function registerJobRoutes(fastify) {
   });
 
   registerSecureRoute(fastify, {
+    name: 'retrosynSaveJobResult',
+    alias: '确认保存作业结果',
+    method: 'POST',
+    url: '/jobs/:id/save',
+    requireLogin: true,
+    requirePermission: P.JOB.RUN,
+    handler: withFail(async (request, reply) => {
+      return reply.result.success('已保存', await jobService.saveResult(request.state.user, request.params.id, request.body?.result ?? null));
+    })
+  });
+
+  registerSecureRoute(fastify, {
     name: 'retrosynCancelJob',
     alias: '取消作业',
     method: 'POST',

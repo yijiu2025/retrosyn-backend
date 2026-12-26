@@ -69,7 +69,13 @@ export async function up({ queryInterface }) {
         ]
       }
     );
-    templateId = Number(inserted?.insertId || 0);
+    // MySQL2 在部分配置下直接返回自增 id 数字（不是 { insertId }），两种都兼容
+    const rawId = inserted && typeof inserted === 'object' ? inserted.insertId : inserted;
+    templateId = Number(rawId || 0);
+    if (!templateId) {
+      const [last] = await sql.query('SELECT LAST_INSERT_ID() AS id');
+      templateId = Number(last?.[0]?.id || 0);
+    }
     if (!templateId) throw new Error('欢迎模板写入失败：未拿到自增 id');
 
     // 版本快照表 name 非空，必须带上；审批状态与模板保持一致

@@ -22,12 +22,12 @@ function guardInternalUrl(raw) {
 /**
  * 调用模型后端 RSIP 接口（内部部署地址，不走用户 URL 守卫）
  * @param {string} path RSIP 路径（含 /v1）
- * @param {{method?:string, body?:object, timeoutMs?:number}} options
+ * @param {{method?:string, body?:object, timeoutMs?:number, externalUid?:string, apiKey?:string}} options
  * @returns {Promise<any>}
  */
-async function requestInfer(path, { method = 'GET', body, timeoutMs = 30000 } = {}) {
+async function requestInfer(path, { method = 'GET', body, timeoutMs = 30000, externalUid = '', apiKey = '' } = {}) {
   const url = guardInternalUrl(`${baseUrl()}${path}`);
-  const token = process.env.RETROSIN_INFER_TOKEN || '';
+  const token = apiKey || process.env.RETROSIN_INFER_TOKEN || '';
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -35,7 +35,8 @@ async function requestInfer(path, { method = 'GET', body, timeoutMs = 30000 } = 
       method,
       headers: {
         'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {})
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(externalUid ? { 'X-External-Uid': externalUid } : {})
       },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal
@@ -82,9 +83,9 @@ async function requestInfer(path, { method = 'GET', body, timeoutMs = 30000 } = 
  * @param {{buffer:Buffer,mimetype:string,filename?:string,timeoutMs?:number}} options
  * @returns {Promise<any>}
  */
-async function requestInferMultipart(path, { buffer, mimetype, filename = 'image.jpg', timeoutMs = 60000 } = {}) {
+async function requestInferMultipart(path, { buffer, mimetype, filename = 'image.jpg', timeoutMs = 60000, externalUid = '', apiKey = '' } = {}) {
   const url = guardInternalUrl(`${baseUrl()}${path}`);
-  const token = process.env.RETROSIN_INFER_TOKEN || '';
+  const token = apiKey || process.env.RETROSIN_INFER_TOKEN || '';
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -92,7 +93,10 @@ async function requestInferMultipart(path, { buffer, mimetype, filename = 'image
     form.append('file', new Blob([buffer], { type: mimetype || 'application/octet-stream' }), filename);
     const res = await fetch(url, {
       method: 'POST',
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(externalUid ? { 'X-External-Uid': externalUid } : {})
+      },
       body: form,
       signal: controller.signal
     });

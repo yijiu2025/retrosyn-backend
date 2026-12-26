@@ -57,7 +57,15 @@ defineRoles([
     app_id: 'retrosyn',
     name: 'RetroSyn 管理员',
     rank_level: 80,
-    description: 'RetroSyn 应用管理员：模型管理与应用配置',
-    policy: policyOf([...userActions, P.QUOTA.MEMBER, P.ADMIN.MODEL, P.ADMIN.CONFIG])
+    description: 'RetroSyn 应用管理员：模型管理、应用配置与管理看板',
+    policy: policyOf([...userActions, P.QUOTA.MEMBER, P.ADMIN.READ, P.ADMIN.MODEL, P.ADMIN.CONFIG])
+  },
+  {
+    code: 'retrosyn_console_viewer',
+    app_id: 'retrosyn',
+    name: 'RetroSyn 看板查看员',
+    rank_level: 40,
+    description: '只读查看 RetroSyn 注册节点、排队请求、用户数与模型请求分布（通用后台 RetroSyn 管理页）',
+    policy: policyOf([P.ADMIN.READ])
   }
 ]);

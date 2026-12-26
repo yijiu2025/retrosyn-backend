@@ -1,11 +1,13 @@
 /**
  * 迁移：为 RetroSyn 管理看板建立独立权限码与角色
  *
- * 权限码 `retrosyn:admin:read` 只授予 `admin` 命名空间下的独立角色
- * `retrosyn_console_viewer`，不放进 `admin:*`（admin_admin）：
+ * 权限码 `retrosyn:admin:read` 属于 RetroSyn 自己的命名空间，授予 `retrosyn`
+ * 应用分组下的独立只读角色 `retrosyn_console_viewer`（不放进 `admin:*`）：
+ *   · 角色在「角色管理 → RetroSyn 有机合成分析」分组下，与业务应用归属一致；
  *   · 平台超管因 GLOBAL `*` 天然可见；
- *   · 其他管理后台账号必须显式授予该角色才能进入 RetroSyn 管理页与调用聚合接口；
- *   · 普通 `retrosyn_user` 与 `retrosyn_admin` 应用角色都不能借本角色越权。
+ *   · 后端 `/api/admin/v1/retrosyn/*` 按 `retrosyn` 命名空间校验该权限码，
+ *     `sid_admin` 会话直接调用，无需换签；
+ *   · 普通 `retrosyn_user` / `retrosyn_member` 无此权限，不能越权看管理看板。
  *
  * 幂等：按 `(app_id, code)` 判角色，按 `(user_id, role_id)` 判绑定。
  *
@@ -13,7 +15,7 @@
  * @since 2026-12-26
  */
 const ROLE = {
-  app_id: 'admin',
+  app_id: 'retrosyn',
   code: 'retrosyn_console_viewer',
   name: 'RetroSyn 看板查看员',
   rank_level: 40,

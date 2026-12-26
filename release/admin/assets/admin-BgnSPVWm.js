@@ -1,1 +1,0 @@
-import{aF as t}from"./main-BDskIsM4.js";import{f as a,g as s,h as c,B as o,_ as n}from"./_plugin-vue_export-helper-DByZRaas.js";const i={class:"device-view-alias","data-mauth-view":"spotlight"},r=a({__name:"index",props:{ctx:{}},setup(e){return(_,d)=>(s(),c("div",i,[o(t,{ctx:e.ctx},null,8,["ctx"])]))}}),m=n(r,[["__scopeId","data-v-777827d3"]]);export{m as default};

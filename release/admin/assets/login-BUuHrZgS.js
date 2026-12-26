@@ -1,0 +1,1 @@
+import{a5 as e}from"./main-BSkDL81d.js";import{f as c,g as a,v as n}from"./_plugin-vue_export-helper-DByZRaas.js";const p=c({__name:"index",props:{ctx:{}},setup(t){return(o,r)=>(a(),n(e,{ctx:t.ctx},null,8,["ctx"]))}});export{p as default};

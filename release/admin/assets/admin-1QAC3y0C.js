@@ -1,0 +1,1 @@
+import{aF as t}from"./main-BSkDL81d.js";import{f as a,g as c,h as s,B as o,_ as n}from"./_plugin-vue_export-helper-DByZRaas.js";const r={class:"device-view-alias","data-mauth-view":"pocket"},_=a({__name:"index",props:{ctx:{}},setup(e){return(d,i)=>(c(),s("div",r,[o(t,{ctx:e.ctx},null,8,["ctx"])]))}}),x=n(_,[["__scopeId","data-v-79f622da"]]);export{x as default};

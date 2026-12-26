@@ -10,7 +10,8 @@
 const retrosynConfig = {
   app_id: 'retrosyn',
   name: 'RetroSyn 有机合成分析',
-  builtin: true,
+  /** 业务应用（非平台基础设施）：归入应用管理的「业务应用」分组 */
+  builtin: false,
   description: '项目化逆合成分析、路线/步骤管理、投料表与实验记录、笔记与共享算力',
   permission_app_id: 'retrosyn',
   default_role: 'retrosyn_user',

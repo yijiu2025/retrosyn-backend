@@ -1,0 +1,1 @@
+import o from"./login-HtmEv5FN.js";import{f as e,g as r,v as n}from"./_plugin-vue_export-helper-DByZRaas.js";import"./main-BSkDL81d.js";import"./fingerprint-ByoK_cOp.js";const x=e({__name:"index",props:{ctx:{}},setup(t){return(c,a)=>(r(),n(o,{ctx:t.ctx},null,8,["ctx"]))}});export{x as default};

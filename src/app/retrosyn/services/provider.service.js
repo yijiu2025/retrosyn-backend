@@ -16,6 +16,7 @@ import { Op } from 'sequelize';
 import { getModel } from '../../../framework/persistence/db/index.js';
 import { badRequest, forbidden, notFound } from '../utils/errors.js';
 import { newPublicId } from '../utils/public-id.js';
+import creditLog from './credit-log.service.js';
 import creditService from './credit.service.js';
 
 const HEARTBEAT_FRESH_S = 90_000;
@@ -255,6 +256,14 @@ async function recoverExpiredLeases() {
     await jobModel().update(patch, {
       where: { id: job.id, status: 'dispatching', leaseId: job.leaseId }
     });
+    await creditLog.writeEvent({
+      eventType: 'provider.lease_expired',
+      severity: patch.status === 'failed' ? 'error' : 'warn',
+      jobPublicId: job.publicId,
+      providerId: job.providerId,
+      userId: job.userId,
+      detail: { attempts, status: patch.status, providerJobId: job.providerJobId }
+    });
     if (patch.status === 'failed') await maybeRefund(job, '租约超时且重派耗尽');
   }
 }
@@ -351,6 +360,13 @@ async function claim(token, payload = {}) {
     );
     const params = parseJson(candidate.paramsJson);
     const claimedAttempts = (Number(candidate.attempts) || 0) + 1;
+    await creditLog.writeEvent({
+      eventType: claimedAttempts > 1 ? 'provider.requeue_claimed' : 'provider.claim',
+      jobPublicId: candidate.publicId,
+      providerId: row.id,
+      userId: candidate.userId,
+      detail: { attempt: claimedAttempts, kind: candidate.kind, leaseId }
+    });
     return {
       job: {
         job_id: candidate.publicId,
@@ -444,7 +460,14 @@ async function result(token, providerJobId, body = {}) {
       durationMs,
       providerJobId
     }).catch((err) => {
-      console.warn(`[provider] 积分结算失败 ${job.publicId}：${err.message}`);
+      creditLog.writeEvent({
+        eventType: 'credit.earn_failed',
+        severity: 'error',
+        userId: row.ownerUserId,
+        jobPublicId: job.publicId,
+        providerId: row.id,
+        detail: { reason: String(err?.message || err).slice(0, 300) }
+      });
       return 0;
     });
   }
@@ -456,6 +479,15 @@ async function result(token, providerJobId, body = {}) {
     durationMs,
     credits: earned,
     modelName: body.result?.model
+  });
+  await creditLog.writeEvent({
+    eventType: suspicious ? 'provider.result_suspicious' : 'provider.result',
+    severity: suspicious ? 'warn' : 'info',
+    userId: row.ownerUserId,
+    jobPublicId: job.publicId,
+    providerId: row.id,
+    amount: earned,
+    detail: { durationMs, suspicious, credited: earned > 0, model: body.result?.model }
   });
   if (suspicious) {
     cooldownNode(row, `结果耗时 ${durationMs}ms 低于下限 ${minMs}ms，不计分`);
@@ -477,6 +509,14 @@ async function fail(token, providerJobId, body = {}) {
     Object.assign(job, requeuePatch(job, errorText));
     await job.save();
     cooldownNode(row, `任务 ${providerJobId} 基础设施失败，退避 ${RETRY_DELAY_MS / 1000}s 后回队`);
+    await creditLog.writeEvent({
+      eventType: 'provider.requeue',
+      severity: 'warn',
+      jobPublicId: job.publicId,
+      providerId: row.id,
+      userId: job.userId,
+      detail: { attempts, errorText, retriable: true, retryDelayMs: RETRY_DELAY_MS }
+    });
     return { ok: true, requeued: true, attempts };
   }
 
@@ -494,6 +534,14 @@ async function fail(token, providerJobId, body = {}) {
   await writeLedger({ row, job, providerJobId, status: 'failed', durationMs, credits: 0 });
   if (retriable) await maybeRefund(job, '多次故障后终止');
   cooldownNode(row, `任务 ${providerJobId} ${retriable ? '重派耗尽' : '任务本身错误'}，不回队`);
+  await creditLog.writeEvent({
+    eventType: 'provider.fail',
+    severity: 'error',
+    jobPublicId: job.publicId,
+    providerId: row.id,
+    userId: job.userId,
+    detail: { attempts, errorCode: job.errorCode, errorText, retriable }
+  });
   return { ok: true, requeued: false, attempts, error_code: job.errorCode };
 }
 
@@ -505,6 +553,14 @@ async function release(token, providerJobId, body = {}) {
     Object.assign(job, requeuePatch(job, reason));
     await job.save();
     cooldownNode(row, `节点释放任务 ${providerJobId}，退避后回队`);
+    await creditLog.writeEvent({
+      eventType: 'provider.release',
+      severity: 'warn',
+      jobPublicId: job.publicId,
+      providerId: row.id,
+      userId: job.userId,
+      detail: { attempts, reason, action: 'requeue' }
+    });
     return { ok: true, requeued: true, attempts };
   }
   job.status = 'failed';

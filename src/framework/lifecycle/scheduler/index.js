@@ -50,7 +50,9 @@ const DEFAULT_CONFIG = {
     'deactivation-execute': { enabled: true, intervalHours: 1, retentionDays: 7 },
     // 审计日志保留：默认 365 天、每批 1000 行，避免 audit_logs 无限增长；
     // 运维可在 data/scheduler_config.json 调 retentionDays 或设 enabled:false 关闭。
-    'audit-log-cleanup': { enabled: true, intervalHours: 24, retentionDays: 365, batchSize: 1000 }
+    'audit-log-cleanup': { enabled: true, intervalHours: 24, retentionDays: 365, batchSize: 1000 },
+    // RetroSyn 积分守恒巡检：每小时校验总获取/总消耗/总充值/总余额，异常立即告警
+    'retrosyn-credit-reconcile': { enabled: true, intervalHours: 1 }
   }
 };
 

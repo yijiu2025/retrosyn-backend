@@ -1,17 +1,20 @@
 /**
- * 积分经济服务（低产出 / 高消耗 / 幂等记账 / 防倒挂防刷分）
+ * 积分经济服务（低产出 / 高消耗 / 幂等记账 / 双池分离 / 防倒挂防刷分）
  *
  * 收入：仅当社区节点产出**有效结果**（结构合法 + 指纹匹配 + 耗时达标 + 非自用任务）
- *       才结算算力积分，收益按秒计费且有单任务上限与每日上限。
- * 支出：发布任务前按参数阶梯预扣积分；多步/高深度/多路线/长时限消耗更高。
- * 充值：仅管理员经 `retrosyn:admin:config` 授权调用，绝不提供用户自助增分接口。
+ *       才结算算力积分，收益按秒计费且有单任务上限与每日上限，进入 earn_balance 池。
+ * 支出：发布任务前按参数阶梯预扣积分；优先扣 earn_balance，不足再扣 purchased_balance。
+ * 充值：仅管理员经 `retrosyn:admin:config` 授权调用，单独进入 purchased_balance 池，
+ *       不计入算力产出/消耗防倒挂指标，绝不提供用户自助增分接口。
  *
- * 全部经 Model/DAO 访问，禁止裸 SQL；余额变更走事务 + 乐观锁 + 唯一幂等键。
+ * 全部经 Model/DAO 访问，禁止裸 SQL；余额变更走事务 + 行锁 + 乐观锁 + 唯一幂等键。
+ * 每次记账都写结构化审计事件（credit-log.service），并做单用户轻量守恒自检。
  */
 import { Op } from 'sequelize';
 import { sequelize, getModel } from '../../../framework/persistence/db/index.js';
 import { createRetrosynError, tooManyRequests } from '../utils/errors.js';
 import { newPublicId } from '../utils/public-id.js';
+import creditLog from './credit-log.service.js';
 
 /** 算力收益：0.01 分/秒（搜索 0.015 分/秒），单任务封顶 1 分，每人每日封顶 20 分 */
 const EARN_PER_SEC = Math.max(0, Number(process.env.RETROSIN_EARN_PER_SEC ?? 0.01));
@@ -21,6 +24,9 @@ const DAILY_EARN_CAP = Math.max(0, Number(process.env.RETROSIN_EARN_DAILY_CAP ??
 
 /** 任务消耗：预测 5 分起，搜索 20 分起；产出远低于消耗，天然防倒挂 */
 const BASE_COST = { predict: 5, search: 20 };
+
+/** 进程内一次性回填标记；定时对账始终强制校验全量账户 */
+let poolsBackfilled = false;
 
 function accountModel() {
   return getModel('retrosyn.CreditAccount');
@@ -72,8 +78,147 @@ async function accountRow(userId) {
   return accountModel().findOne({ where: { userId: Number(userId) } });
 }
 
+/**
+ * 兼容旧账户：双池字段上线后首次访问时按流水回溯补齐两池余额。
+ * 若回溯总和与总余额不符，视为异常注入/账本损坏，立即告警且不静默改余额。
+ */
+async function ensurePoolConsistency(userId = null, { force = false } = {}) {
+  if (poolsBackfilled && !force) return;
+  const where = {};
+  if (userId) where.userId = Number(userId);
+  const accounts = await accountModel().findAll({ where });
+  for (const account of accounts) {
+    const total = round2(account.balance);
+    const earned = round2(account.earnBalance);
+    const purchased = round2(account.purchasedBalance);
+    if (Math.abs(earned + purchased - total) < 0.005) continue;
+
+    const rows = await ledgerModel().findAll({
+      where: { userId: account.userId },
+      order: [['id', 'ASC']]
+    });
+    let poolEarn = 0;
+    let poolPurchased = 0;
+    for (const r of rows) {
+      const d = round2(r.delta);
+      const p = r.pool;
+      if (p === 'earn' || p === 'purchased') {
+        if (p === 'earn') poolEarn = round2(poolEarn + d);
+        else poolPurchased = round2(poolPurchased + d);
+      } else if (r.kind === 'earn') {
+        poolEarn = round2(poolEarn + d);
+      } else if (r.kind === 'topup') {
+        poolPurchased = round2(poolPurchased + d);
+      } else if (r.kind === 'spend') {
+        const cost = Math.max(0, -d);
+        const fromEarn = Math.min(Math.max(0, poolEarn), cost);
+        poolEarn = round2(poolEarn - fromEarn);
+        poolPurchased = round2(poolPurchased - (cost - fromEarn));
+      } else if (r.kind === 'refund') {
+        poolPurchased = round2(poolPurchased + d);
+      }
+    }
+    if (Math.abs(round2(poolEarn + poolPurchased) - total) >= 0.005) {
+      await creditLog.writeEvent({
+        eventType: 'reconcile.alert',
+        severity: 'error',
+        userId: account.userId,
+        amount: round2(total - (poolEarn + poolPurchased)),
+        detail: {
+          anomaly: 'POOL_BACKFILL_MISMATCH',
+          balance: total,
+          ledgerEarn: poolEarn,
+          ledgerPurchased: poolPurchased
+        }
+      });
+      continue;
+    }
+    await accountModel().update(
+      { earnBalance: poolEarn, purchasedBalance: poolPurchased, version: (Number(account.version) || 0) + 1 },
+      { where: { id: account.id, version: account.version || 0 } }
+    );
+  }
+  if (!userId) poolsBackfilled = true;
+}
+
 async function balanceOf(userId) {
+  await ensurePoolConsistency(userId);
   return round2((await accountRow(userId))?.balance || 0);
+}
+
+/** 单用户写后轻量自检：总余额必须等于该用户流水净额，否则立即告警 */
+async function quickCheck(userId, context = {}) {
+  const uid = Number(userId);
+  if (!Number.isFinite(uid) || uid <= 0) return;
+  try {
+    const [account, net] = await Promise.all([
+      accountRow(uid),
+      ledgerModel().sum('delta', { where: { userId: uid } })
+    ]);
+    const delta = round2(toNum(account?.balance || 0) - toNum(net));
+    if (Math.abs(delta) >= 0.005 || (account && toNum(account.balance) < 0)) {
+      await creditLog.writeEvent({
+        eventType: 'reconcile.alert',
+        severity: 'error',
+        userId: uid,
+        amount: delta,
+        detail: { anomaly: 'BALANCE_MISMATCH_AFTER_WRITE', balance: toNum(account?.balance || 0), ledgerNet: toNum(net), ...context }
+      });
+    }
+  } catch (err) {
+    creditLog.emit('error', 'reconcile.check_failed', { userId: uid, message: err?.message || String(err) });
+  }
+}
+
+/**
+ * 计算本次变更在各余额池上的分摊流水
+ * 消费优先扣算力池，保护已购积分；退款按原消费流水各池占比回退。
+ */
+async function buildLegs({ uid, amount, kind, idem, jobPublicId, transaction }) {
+  if (kind === 'earn') {
+    return [{ pool: 'earn', delta: amount, idempotencyKey: idem }];
+  }
+  if (kind === 'topup') {
+    return [{ pool: 'purchased', delta: amount, idempotencyKey: idem }];
+  }
+  if (kind === 'spend') {
+    const cost = Math.max(0, -amount);
+    const fromEarn = Math.min(Math.max(0, 0), cost); // 占位，真实值由账户余额计算后填充
+    void fromEarn;
+    return { dynamic: 'spend', cost, idem };
+  }
+  if (kind === 'refund') {
+    const spends = jobPublicId
+      ? await ledgerModel().findAll({
+          where: { userId: uid, jobPublicId, kind: 'spend' },
+          transaction
+        })
+      : [];
+    const spendEarn = spends.filter(s => s.pool === 'earn').reduce((a, b) => a + toNum(b.delta), 0) * -1;
+    const spendPurchased = spends.filter(s => s.pool === 'purchased').reduce((a, b) => a + toNum(b.delta), 0) * -1;
+    const totalSpent = round2(spendEarn + spendPurchased);
+    if (totalSpent <= 0) {
+      // 旧版无池流水：退款计入购买池，避免虚增算力产出
+      return [{ pool: 'purchased', delta: amount, idempotencyKey: idem }];
+    }
+    const legs = [];
+    let left = amount;
+    if (spendEarn > 0) {
+      const share = spends.length > 1 ? Math.min(spendEarn, round2(amount * (spendEarn / totalSpent))) : Math.min(spendEarn, amount);
+      legs.push({ pool: 'earn', delta: share, idempotencyKey: `${idem}:earn` });
+      left = round2(left - share);
+    }
+    if (spendPurchased > 0 && left > 0) {
+      legs.push({ pool: 'purchased', delta: Math.min(spendPurchased, left), idempotencyKey: `${idem}:purchased` });
+      left = round2(left - Math.min(spendPurchased, left));
+    }
+    if (left > 0) {
+      // 原消费按池上限封顶后仍有余额，归入购买池并在事件日志记录
+      legs.push({ pool: 'purchased', delta: left, idempotencyKey: `${idem}:purchased` });
+    }
+    return legs.filter(l => round2(l.delta) !== 0);
+  }
+  return [];
 }
 
 /**
@@ -89,6 +234,7 @@ async function applyDelta({
   delta,
   kind,
   jobId = null,
+  jobPublicId = null,
   providerJobId = null,
   idempotencyKey = null,
   operatorUserId = null,
@@ -104,17 +250,20 @@ async function applyDelta({
   if (!['earn', 'spend', 'topup', 'refund'].includes(kind)) {
     throw createRetrosynError('RETROSIN_CREDIT_KIND_INVALID', '积分流水类型无效', 400);
   }
-  const idem = idempotencyKey ? String(idempotencyKey).slice(0, 128) : null;
-  if (idem) {
-    const existing = await ledgerModel().findOne({ where: { idempotencyKey: idem } });
+  await ensurePoolConsistency(uid);
+  const idem = idempotencyKey ? String(idempotencyKey).slice(0, 120) : null;
+  const idemCandidates = idem ? [idem, `${idem}:earn`, `${idem}:purchased`] : [];
+  if (idemCandidates.length) {
+    const existing = await ledgerModel().findOne({ where: { idempotencyKey: { [Op.in]: idemCandidates } } });
     if (existing) {
       return { balance: await balanceOf(uid), delta: toNum(existing.delta), duplicated: true };
     }
   }
 
+  let result = null;
   for (let attempt = 0; attempt < 6; attempt++) {
     try {
-      return await sequelize.transaction(async (t) => {
+      result = await sequelize.transaction(async (t) => {
         let account = await accountModel().findOne({
           where: { userId: uid },
           transaction: t,
@@ -123,7 +272,7 @@ async function applyDelta({
         if (!account) {
           const [created] = await accountModel().findOrCreate({
             where: { userId: uid },
-            defaults: { balance: 0, version: 0 },
+            defaults: { balance: 0, earnBalance: 0, purchasedBalance: 0, version: 0 },
             transaction: t
           });
           account = created;
@@ -141,6 +290,7 @@ async function applyDelta({
           if (remaining <= 0) throw tooManyRequests('今日算力积分已达上限，请明日再接单');
           effective = Math.min(effective, remaining);
         }
+
         const current = round2(account.balance);
         const next = round2(current + effective);
         if (next < minBalance) {
@@ -150,33 +300,114 @@ async function applyDelta({
             402
           );
         }
-        const [affected] = await accountModel().update(
-          { balance: next, version: (Number(account.version) || 0) + 1 },
-          { where: { id: account.id, version: account.version || 0 }, transaction: t }
-        );
-        if (affected !== 1) throw createRetrosynError('RETROSIN_CREDIT_CONFLICT', '积分余额并发冲突，请重试', 409);
-        await ledgerModel().create(
-          {
+
+        let earnBal = round2(account.earnBalance);
+        let purchasedBal = round2(account.purchasedBalance);
+        if (Math.abs(earnBal + purchasedBal - current) >= 0.005) {
+          // 账户双池与总余额不符：拒绝继续记账，记录日志并交由定时对账落告警，避免异常注入扩散
+          creditLog.emit('error', 'reconcile.alert', {
+            userId: uid,
+            anomaly: 'POOL_SUM_MISMATCH',
+            kind,
+            balance: current,
+            earnBalance: earnBal,
+            purchasedBalance: purchasedBal
+          });
+          throw createRetrosynError('RETROSIN_CREDIT_STATE_CORRUPT', '积分账户状态异常，已中止记账并告警', 409);
+        }
+
+        let legs = await buildLegs({ uid, amount: effective, kind, idem, jobPublicId, transaction: t });
+        if (legs.dynamic === 'spend') {
+          const cost = legs.cost;
+          const fromEarn = Math.min(Math.max(0, earnBal), cost);
+          const fromPurchased = round2(cost - fromEarn);
+          legs = [
+            { pool: 'earn', delta: -fromEarn, idempotencyKey: `${idem}:earn` },
+            { pool: 'purchased', delta: -fromPurchased, idempotencyKey: `${idem}:purchased` }
+          ].filter(l => round2(l.delta) !== 0);
+        }
+
+        let runningTotal = current;
+        const ledgerRows = [];
+        for (const leg of legs) {
+          const d = round2(leg.delta);
+          if (leg.pool === 'earn') {
+            earnBal = round2(earnBal + d);
+            if (earnBal < -0.004) throw createRetrosynError('RETROSIN_CREDIT_STATE_CORRUPT', '算力积分池余额异常', 409);
+          } else {
+            purchasedBal = round2(purchasedBal + d);
+            if (purchasedBal < -0.004) throw createRetrosynError('RETROSIN_CREDIT_STATE_CORRUPT', '购买积分池余额异常', 409);
+          }
+          runningTotal = round2(runningTotal + d);
+          ledgerRows.push({
             publicId: newPublicId('crd'),
             userId: uid,
-            delta: effective,
-            balanceAfter: next,
+            delta: d,
+            balanceAfter: runningTotal,
+            pool: leg.pool,
+            poolBalanceAfter: leg.pool === 'earn' ? earnBal : purchasedBal,
+            jobPublicId: jobPublicId ? String(jobPublicId).slice(0, 64) : null,
             kind,
             jobId,
             providerJobId,
-            idempotencyKey: idem,
+            idempotencyKey: leg.idempotencyKey ? String(leg.idempotencyKey).slice(0, 128) : null,
             operatorUserId,
             note: String(note || '').slice(0, 255)
+          });
+        }
+        if (Math.abs(runningTotal - next) >= 0.005 || Math.abs(round2(earnBal + purchasedBal) - next) >= 0.005) {
+          throw createRetrosynError('RETROSIN_CREDIT_STATE_CORRUPT', '积分分摊校验失败，已中止记账并告警', 409);
+        }
+
+        const [affected] = await accountModel().update(
+          {
+            balance: next,
+            earnBalance: earnBal < 0 ? 0 : earnBal,
+            purchasedBalance: purchasedBal < 0 ? 0 : purchasedBal,
+            version: (Number(account.version) || 0) + 1
           },
-          { transaction: t }
+          { where: { id: account.id, version: account.version || 0 }, transaction: t }
         );
-        return { balance: next, delta: effective, duplicated: false };
+        if (affected !== 1) throw createRetrosynError('RETROSIN_CREDIT_CONFLICT', '积分余额并发冲突，请重试', 409);
+        for (const row of ledgerRows) {
+          await ledgerModel().create(row, { transaction: t });
+        }
+        return {
+          balance: next,
+          earnBalance: earnBal < 0 ? 0 : earnBal,
+          purchasedBalance: purchasedBal < 0 ? 0 : purchasedBal,
+          delta: effective,
+          legs,
+          duplicated: false
+        };
       });
+      const out = result;
+      await quickCheck(uid, { kind, jobPublicId, delta: out.delta });
+      await creditLog.writeEvent({
+        eventType: `credit.${kind}`,
+        userId: uid,
+        jobPublicId,
+        providerJobId,
+        amount: out.delta,
+        detail: {
+          balanceAfter: out.balance,
+          earnBalance: out.earnBalance,
+          purchasedBalance: out.purchasedBalance,
+          poolSplit: out.legs.map(l => ({ pool: l.pool, delta: round2(l.delta) })),
+          operatorUserId,
+          note
+        }
+      });
+      return out;
     } catch (err) {
+      if (process.env.RETROSIN_CREDIT_DEBUG) creditLog.emit('warn', 'credit.apply_delta_error', { attempt, kind, userId: uid, code: err.code, message: err.message });
       if (err.code === 'RETROSIN_CREDIT_CONFLICT' && attempt < 5) continue;
       if (idem && String(err.message || '').includes('Duplicate entry')) {
-        const row = await ledgerModel().findOne({ where: { idempotencyKey: idem } });
+        const row = await ledgerModel().findOne({ where: { idempotencyKey: { [Op.in]: idemCandidates } } });
         return { balance: await balanceOf(uid), delta: toNum(row?.delta || 0), duplicated: true };
+      }
+      if (err.code === 'RETROSIN_CREDIT_STATE_CORRUPT') {
+        creditLog.emit('error', 'reconcile.alert', { userId: uid, anomaly: 'STATE_CORRUPT', kind });
       }
       throw err;
     }
@@ -192,14 +423,14 @@ async function spendForJob(userId, payload, publicId) {
     userId,
     delta: -cost,
     kind: 'spend',
-    jobId: null,
+    jobPublicId: publicId,
     idempotencyKey: `spend:${publicId}`,
     note: `${payload.kind === 'search' ? '搜索' : '预测'}作业 ${publicId}`
   });
   return { cost, balance: res.balance };
 }
 
-/** 任务终态失败/取消后退费（幂等，仅一次） */
+/** 任务终态失败/取消后退费（幂等，仅一次，按原消费池回退） */
 async function refundForJob({ userId, jobId, publicId, cost, reason = '' }) {
   const amount = round2(cost);
   if (amount <= 0) return { refunded: false, balance: await balanceOf(userId) };
@@ -208,19 +439,20 @@ async function refundForJob({ userId, jobId, publicId, cost, reason = '' }) {
     delta: amount,
     kind: 'refund',
     jobId,
+    jobPublicId: publicId,
     idempotencyKey: `refund:${publicId}`,
     note: `作业 ${publicId} 退费：${reason}`.slice(0, 255)
   });
   return { refunded: !res.duplicated, balance: res.balance };
 }
 
-/** 管理员充值：唯一可增发积分的入口，必须携带操作者 user_id 便于审计 */
+/** 管理员充值：唯一可增发积分的入口，单独计入购买池，必须携带操作者 user_id 便于审计 */
 async function topup({ userId, amount, operatorUserId, note = '' }) {
   const value = round2(amount);
   if (value <= 0 || value > 100000) {
     throw createRetrosynError('RETROSIN_CREDIT_AMOUNT_INVALID', '充值积分须在 (0, 100000] 范围内', 400);
   }
-  return applyDelta({
+  const res = await applyDelta({
     userId,
     delta: value,
     kind: 'topup',
@@ -228,6 +460,14 @@ async function topup({ userId, amount, operatorUserId, note = '' }) {
     idempotencyKey: `topup:${operatorUserId}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`,
     note: `管理员充值：${note || '无备注'}`
   });
+  await creditLog.writeEvent({
+    eventType: 'credit.topup_audit',
+    severity: value >= 10000 ? 'warn' : 'info',
+    userId: Number(userId),
+    amount: value,
+    detail: { operatorUserId, note, purchasedBalance: res.purchasedBalance }
+  });
+  return res;
 }
 
 /**
@@ -250,6 +490,7 @@ async function earnFromCompute({ ownerUserId, job, durationMs, providerJobId }) 
     delta: earn,
     kind: 'earn',
     jobId: job.id,
+    jobPublicId: job.publicId,
     providerJobId,
     idempotencyKey: `earn:${job.publicId}`,
     note: `算力收益 ${job.kind} ${job.publicId}`,
@@ -259,15 +500,18 @@ async function earnFromCompute({ ownerUserId, job, durationMs, providerJobId }) 
 }
 
 async function summary(userId) {
+  await ensurePoolConsistency(userId);
   const uid = Number(userId);
-  const balance = await balanceOf(uid);
+  const account = await accountRow(uid);
   const items = await ledgerModel().findAll({
     where: { userId: uid },
     order: [['created_at', 'DESC']],
     limit: 50
   });
   return {
-    balance,
+    balance: round2(account?.balance || 0),
+    earnBalance: round2(account?.earnBalance || 0),
+    purchasedBalance: round2(account?.purchasedBalance || 0),
     earnPerSec: EARN_PER_SEC,
     searchEarnWeight: SEARCH_EARN_WEIGHT,
     maxEarnPerJob: MAX_EARN_PER_JOB,
@@ -277,6 +521,8 @@ async function summary(userId) {
       publicId: i.publicId,
       delta: toNum(i.delta),
       balanceAfter: toNum(i.balanceAfter),
+      pool: i.pool,
+      jobPublicId: i.jobPublicId,
       kind: i.kind,
       jobId: i.jobId,
       operatorUserId: i.operatorUserId,
@@ -289,11 +535,14 @@ async function summary(userId) {
 export default {
   quoteCost,
   balanceOf,
+  summary,
+  applyDelta,
   spendForJob,
   refundForJob,
   topup,
   earnFromCompute,
-  summary,
+  ensurePoolConsistency,
+  quickCheck,
   toNum,
   round2
 };

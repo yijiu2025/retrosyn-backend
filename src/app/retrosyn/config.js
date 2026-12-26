@@ -30,7 +30,7 @@ const retrosynConfig = {
     scope: 'openid profile email',
     token_endpoint_auth_method: 'none',
     application_type: 'web',
-    skip_consent: true,
+    skip_consent: false,
     scope_metadata: {
       profile: { name: '公开资料', desc: '获取你的用户名、昵称、头像，用于展示' },
       email: { name: '邮箱', desc: '获取你的邮箱，用于账号与备份通知' }

@@ -206,6 +206,9 @@ async function deleteDevice(userId, publicId) {
  *
  * 同一个账号在两边都登录了，归属直接由登录会话确定，不需要任何绑定码或认领。
  * 以永久设备码为幂等键：同一台设备重复登录只刷新归属与名称，不会重复建记录；
+ * 同时每次登记都会轮换并返回一枚新节点令牌——本地模型服务在登出/关闭共享时
+ * 已被清空本地令牌，若这里不返回令牌，它只能回退去 POST /provider-nodes 再新建
+ * 一条同名 Provider 记录，导致同一台机器在管理后台出现两条节点。
  * 绝不采信客户端自报的 userId，也绝不把匿名节点改写成归属设备。
  */
 async function registerLocalDevice(userId, payload = {}) {
@@ -226,11 +229,17 @@ async function registerLocalDevice(userId, payload = {}) {
     if (Number(row.ownerUserId) !== Number(userId)) {
       throw forbidden('该设备已属于其他账号，请确认本机登录的云端账号');
     }
+    // 同一设备重复登录：复用原记录并轮换令牌（明文仅本次返回），不再新建第二条节点
+    const plain = 'nsk_' + newPublicId('node').replace(/_/g, '');
     row.name = name;
     if (baseUrl) row.baseUrl = baseUrl;
+    row.tokenHash = providerService.hashToken(plain);
+    row.tokenCreatedAt = new Date();
+    row.cooldownUntil = null;
+    row.status = 'offline';
     row.rev = (Number(row.rev) || 0) + 1;
     await row.save();
-    return { ok: true, created: false, device: deviceView(row) };
+    return { ok: true, created: false, device: deviceView(row), nodeToken: plain };
   }
 
   const plain = 'nsk_' + newPublicId('node').replace(/_/g, '');

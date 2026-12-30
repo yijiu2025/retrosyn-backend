@@ -157,28 +157,46 @@ async function registerNodeReportRoutes(fastify) {
       const provider = getModel('retrosyn.Provider');
       const plain = 'nsk_anon_' + newPublicId('anon').replace(/_/g, '');
       const hash = crypto.createHash('sha256').update(plain).digest('hex');
-      const row = await provider.create({
-        publicId: newPublicId('prv'),
-        ownerUserId: null,
-        anonymous: true,
-        name: String(clean(body.node_name || '匿名算力节点', 100) || '匿名算力节点'),
-        tokenHash: hash,
-        mode: 'pull',
-        status: 'offline',
-        sharedEnabled: true,
-        idleOnly: true,
-        modelsJson: {},
-        maxConcurrency: 1,
-        dailyJobLimit: 200,
-        dailyUsed: 0,
-        dailyDate: null,
-        tokenCreatedAt: new Date(),
-        cooldownUntil: null,
-        protocolVersion: '1',
-        trustLevel: 'private',
-        statsJson: {},
-        rev: 1
-      });
+      const nodeName = String(clean(body.node_name || '匿名算力节点', 100) || '匿名算力节点');
+      // 同一设备重复申请匿名令牌时复用原匿名 Provider 行并轮换令牌，
+      // 避免每次重启/换令牌都在「注册节点」里多出一条匿名重复行。
+      const existing = deviceCode ? await provider.findOne({ where: { deviceCode, anonymous: true } }) : null;
+      let row;
+      if (existing) {
+        existing.name = nodeName;
+        existing.tokenHash = hash;
+        existing.tokenCreatedAt = new Date();
+        existing.cooldownUntil = null;
+        existing.status = 'offline';
+        existing.sharedEnabled = true;
+        existing.rev = (Number(existing.rev) || 0) + 1;
+        await existing.save();
+        row = existing;
+      } else {
+        row = await provider.create({
+          publicId: newPublicId('prv'),
+          ownerUserId: null,
+          anonymous: true,
+          deviceCode: deviceCode || null,
+          name: nodeName,
+          tokenHash: hash,
+          mode: 'pull',
+          status: 'offline',
+          sharedEnabled: true,
+          idleOnly: true,
+          modelsJson: {},
+          maxConcurrency: 1,
+          dailyJobLimit: 200,
+          dailyUsed: 0,
+          dailyDate: null,
+          tokenCreatedAt: new Date(),
+          cooldownUntil: null,
+          protocolVersion: '1',
+          trustLevel: 'private',
+          statsJson: {},
+          rev: 1
+        });
+      }
       return reply.result.success('已签发匿名算力令牌（不归属任何用户、不计积分）', {
         nodeToken: plain,
         public_id: row.publicId,

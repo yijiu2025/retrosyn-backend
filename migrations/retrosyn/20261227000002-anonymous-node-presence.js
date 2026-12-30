@@ -67,6 +67,8 @@ export async function up({ queryInterface, Sequelize: S }) {
       ip_hash: { type: S.STRING(64), allowNull: true },
       seen_count: { type: S.INTEGER, allowNull: false, defaultValue: 1 },
       last_seen_at: { type: S.DATE, allowNull: false },
+      // 模型 paranoid: true，必须带软删除列（老库由 20261230000001 幂等补列）
+      deleted_at: { type: S.DATE, allowNull: true },
       ...timestampsOf(S)
     });
   }

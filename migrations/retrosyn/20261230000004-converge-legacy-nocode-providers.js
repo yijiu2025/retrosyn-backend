@@ -32,6 +32,20 @@ function timeOf(value) {
   return value ? new Date(value).getTime() || 0 : 0;
 }
 
+/**
+ * 把心跳时间格式化为 MySQL DATETIME 字面量（UTC 墙钟时间）
+ *
+ * ⚠️ 不能把 Date 对象直接放进 replacements：Sequelize 的 replacement 序列化会用
+ * Node 进程本地时区（本机为 +08:00）格式化 Date，而连接会话是 time_zone='+00:00'，
+ * 写入时又多偏移一次，导致 last_heartbeat_at 比真实时间快 8 小时。
+ */
+function heartbeatSql(value) {
+  if (!value) return null;
+  const d = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString().slice(0, 19).replace('T', ' ');
+}
+
 function modelCount(models) {
   const list = Array.isArray(models.shared_models)
     ? models.shared_models
@@ -82,7 +96,7 @@ async function mergeInto(queryInterface, keeper, loser) {
         id: keeper.id,
         models: JSON.stringify(models || {}),
         stats: JSON.stringify(stats || {}),
-        heartbeat: heartbeat || null,
+        heartbeat: heartbeatSql(heartbeat),
         shared: Number(keeper.shared_enabled) || Number(loser.shared_enabled) ? 1 : 0,
         maxConcurrency: Math.max(Number(keeper.max_concurrency) || 1, Number(loser.max_concurrency) || 1),
         dailyJobLimit: Math.max(Number(keeper.daily_job_limit) || 200, Number(loser.daily_job_limit) || 200),

@@ -9,16 +9,21 @@
  *
  * 身份原则：节点 token 只以 SHA-256 存 `retrosyn_provider.token_hash`；
  * 谁提供算力由 token 反查 `owner_user_id` 决定，绝不采信节点自报的用户身份。
+ * 未登录的匿名节点可注册并提供算力（`anonymous=true`、`owner_user_id=NULL`），
+ * 但绝不写贡献账本、绝不发积分、绝不归属任何用户。
  * 贡献分只由图 1（result）计，失败/释放不计分。
  */
 import crypto from 'node:crypto';
 import { Op } from 'sequelize';
 import { getModel } from '../../../framework/persistence/db/index.js';
+import { createLogger } from '../../../framework/support/log/index.js';
 import { badRequest, forbidden, notFound } from '../utils/errors.js';
 import { newPublicId } from '../utils/public-id.js';
 import creditLog from './credit-log.service.js';
 import creditService from './credit.service.js';
+import resultService from './result.service.js';
 
+const log = createLogger('app.retrosyn.provider');
 const HEARTBEAT_FRESH_S = 90_000;
 const LEASE_MS = 120_000;
 // 同一任务最多领取次数：默认 2（首次 + 一次基础设施故障重派），同一时刻仍只被一个节点持有
@@ -26,6 +31,8 @@ const MAX_ATTEMPTS = Math.max(1, Number(process.env.RETROSIN_PROVIDER_MAX_ATTEMP
 const RETRY_DELAY_MS = Math.max(0, Number(process.env.RETROSIN_PROVIDER_RETRY_DELAY_MS || 10_000));
 const COOLDOWN_MS = 60_000;
 const TOKEN_ROTATE_DAYS = 90;
+// 节点社区任务并发上限（与本地设置页一致，最多 2，防止接单过多占着不执行耽误他人时间）
+const MAX_CONCURRENCY_CAP = 2;
 const MIN_DURATION_MS = { predict: 300, search: 1000 };
 
 // 可回队的瞬时故障码（节点/网络/设备侧）；任务本身错误一律不在此列
@@ -36,10 +43,19 @@ const RETRIABLE_ERROR_CODES = new Set([
   'RETROSIN_DEVICE_ERROR',
   'RETROSIN_WORKER_OOM',
   'RETROSIN_INFER_TIMEOUT',
-  'RETROSIN_PREEMPTED'
+  'RETROSIN_PREEMPTED',
+  // 节点侧资源/能力类失败：换一个算力节点可能就能跑，允许回队重派
+  'RETROSIN_INSUFFICIENT_MEMORY',
+  'RETROSIN_MODEL_LOAD_FAILED',
+  'MODEL_LOAD_FAILED',
+  'INSUFFICIENT_MEMORY',
+  'WORKER_OOM',
+  'WORKER_UNAVAILABLE'
 ]);
-const DETERMINISTIC_HINT = /invalid|illegal|restricted|unsupported|not found|bad request|parse|参数|非法|受限|不支持|解析失败|smiles/i;
-const TRANSIENT_HINT = /timeout|oom|out of memory|memory|terminated|cuda|device|gpu|network|connection|disconnect|worker|超时|内存|设备|断连|抢占/i;
+const DETERMINISTIC_HINT =
+  /invalid|illegal|restricted|unsupported|not found|bad request|parse|参数|非法|受限|不支持|解析失败|smiles/i;
+const TRANSIENT_HINT =
+  /timeout|oom|out of memory|memory|terminated|cuda|device|gpu|network|connection|disconnect|worker|超时|内存|设备|断连|抢占/i;
 
 /** 失败原因分流：仅显式可重试码/标志或明确瞬时故障特征才回队，未知错误保守终止 */
 function isRetriableFailure(body = {}, fallbackCode = '') {
@@ -49,8 +65,9 @@ function isRetriableFailure(body = {}, fallbackCode = '') {
   if (RETRIABLE_ERROR_CODES.has(code)) return true;
   if (
     code.startsWith('RETROSIN_INVALID_') ||
-    ['BAD_REQUEST', 'MODEL_NOT_READY', 'INVALID_TASK', 'INVALID_SMILES', 'RESTRICTED'].includes(code)
-  ) return false;
+    ['BAD_REQUEST', 'INVALID_TASK', 'INVALID_SMILES', 'RESTRICTED'].includes(code)
+  )
+    return false;
   const text = String(body.error || body.reason || '');
   if (DETERMINISTIC_HINT.test(text)) return false;
   return TRANSIENT_HINT.test(text);
@@ -73,7 +90,10 @@ function requeuePatch(job, reason) {
 }
 
 function hashToken(plain) {
-  return crypto.createHash('sha256').update(String(plain || '')).digest('hex');
+  return crypto
+    .createHash('sha256')
+    .update(String(plain || ''))
+    .digest('hex');
 }
 
 function todayStr() {
@@ -91,33 +111,42 @@ function taskFingerprint(row, job) {
 
 function cooldownNode(row, reason) {
   if (!row.id) return;
-  model().update(
-    { cooldownUntil: new Date(Date.now() + COOLDOWN_MS) },
-    { where: { id: row.id } }
-  ).catch(() => {});
-  console.warn(`[provider] 节点 ${row.publicId} 冷却 ${COOLDOWN_MS / 1000}s：${reason}`);
+  model()
+    .update({ cooldownUntil: new Date(Date.now() + COOLDOWN_MS) }, { where: { id: row.id } })
+    .catch(() => {});
+  log.warn(`[provider] 节点 ${row.publicId} 冷却 ${COOLDOWN_MS / 1000}s：${reason}`);
 }
 
 function validResultFor(job, result) {
   if (!result || typeof result !== 'object' || Array.isArray(result)) return false;
   if (job.kind === 'search') return Array.isArray(result.routes);
-  if (job.kind === 'predict') return Array.isArray(result.results) || Array.isArray(result.routes) || Array.isArray(result.reactions);
+  if (job.kind === 'predict')
+    return Array.isArray(result.results) || Array.isArray(result.routes) || Array.isArray(result.reactions);
   return true;
 }
 
 function parseJson(value) {
   if (typeof value === 'string') {
-    try { return JSON.parse(value); } catch { return {}; }
+    try {
+      return JSON.parse(value);
+    } catch {
+      return {};
+    }
   }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
   // 兼容历史被按字符索引写坏的 JSON 列（{"0":"{","1":"\""...}）
   const keys = Object.keys(value);
   if (keys.length && keys.every(k => /^\d+$/.test(k))) {
-    const rebuilt = keys.sort((a, b) => Number(a) - Number(b)).map(k => String(value[k])).join('');
+    const rebuilt = keys
+      .sort((a, b) => Number(a) - Number(b))
+      .map(k => String(value[k]))
+      .join('');
     try {
       const parsed = JSON.parse(rebuilt);
       return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-    } catch { return {}; }
+    } catch {
+      return {};
+    }
   }
   return value;
 }
@@ -154,28 +183,115 @@ function publicView(row) {
   return data;
 }
 
+function deviceCodeOf(value) {
+  const raw = String(value || '')
+    .trim()
+    .toUpperCase();
+  return /^RS-(?:[0-9A-F]{8}-){2}[0-9A-F]{8}$|^RS-(?:[0-9A-F]{4}-){2}[0-9A-F]{4}$/.test(raw) ? raw : '';
+}
+
+/** 汇总节点上报的模型列表：注册模型 = 运行中 + 支持懒加载启动 */
+function modelListsFromPayload(payload = {}, fallback = {}) {
+  const keysOf = list =>
+    (Array.isArray(list) ? list : []).map(m => (typeof m === 'string' ? m : m?.key)).filter(Boolean);
+  const models = Array.isArray(payload.models) ? payload.models : [];
+  const fromModels = models.map(m => (typeof m === 'string' ? m : m?.key)).filter(Boolean);
+  const registered = keysOf(payload.registered_models);
+  const shared = keysOf(payload.shared_models);
+  const running = keysOf(payload.running_models).length
+    ? keysOf(payload.running_models)
+    : models
+        .filter(m => m && typeof m === 'object' && m.running)
+        .map(m => m.key)
+        .filter(Boolean);
+  const lazy = keysOf(payload.lazy_load_models).length
+    ? keysOf(payload.lazy_load_models)
+    : models
+        .filter(m => m && typeof m === 'object' && m.lazy_load)
+        .map(m => m.key)
+        .filter(Boolean);
+  const mergedRunning = running.length
+    ? running
+    : Array.isArray(fallback.running_models)
+      ? fallback.running_models
+      : [];
+  const mergedLazy = lazy.length ? lazy : Array.isArray(fallback.lazy_load_models) ? fallback.lazy_load_models : [];
+  const registeredFinal = registered.length
+    ? registered
+    : fromModels.length
+      ? fromModels
+      : Array.isArray(fallback.registered_models)
+        ? fallback.registered_models
+        : [];
+  const sharedFinal = shared.length
+    ? shared
+    : registeredFinal.length
+      ? registeredFinal
+      : fromModels.length
+        ? fromModels
+        : [];
+  // 注册集合至少包含运行中 + 支持懒加载的模型（兼容旧节点只报 running 字段）
+  const union = [...new Set([...registeredFinal, ...mergedRunning, ...mergedLazy])];
+  return {
+    registered_models: union.length ? union : registeredFinal,
+    shared_models: [...new Set([...sharedFinal, ...mergedRunning, ...mergedLazy])],
+    running_models: mergedRunning,
+    lazy_load_models: mergedLazy,
+    models: fromModels.length ? fromModels : union
+  };
+}
+
 async function register(token, payload = {}) {
   if (!token) throw badRequest('缺少节点令牌');
   const hash = hashToken(token);
   const existing = await model().findOne({ where: { tokenHash: hash } });
   const now = new Date();
-  const models = Array.isArray(payload.models) ? payload.models : (payload.registered_models || []);
+  const lists = modelListsFromPayload(payload);
   const hardware = payload.hardware || {};
   const stats = {
     hardware,
     version: payload.version || '',
-    registered_models: models.map(m => (typeof m === 'string' ? m : m?.key)).filter(Boolean),
-    shared_models: (Array.isArray(payload.shared_models) ? payload.shared_models : models).map(m => (typeof m === 'string' ? m : m?.key)).filter(Boolean),
+    registered_models: lists.registered_models,
+    shared_models: lists.shared_models,
+    running_models: lists.running_models,
+    lazy_load_models: lists.lazy_load_models,
+    lazy_load_enabled: Boolean(payload.lazy_load_enabled),
     stats: payload.stats || {}
   };
   if (!existing) {
-    throw forbidden('算力节点未授权：请先在账号「算力节点」中签发节点令牌');
+    // 匿名算力节点：只为「提供算力」而存在，不绑定任何用户，也不产生积分记录
+    const row = await model().create({
+      publicId: newPublicId('prv'),
+      ownerUserId: null,
+      anonymous: true,
+      name: String(payload.node_name || '匿名算力节点').slice(0, 100),
+      deviceCode: deviceCodeOf(payload.device_code) || undefined,
+      tokenHash: hash,
+      mode: 'pull',
+      status: 'online',
+      sharedEnabled: true,
+      idleOnly: true,
+      modelsJson: stats,
+      maxConcurrency: 1,
+      dailyJobLimit: 200,
+      dailyUsed: 0,
+      dailyDate: null,
+      tokenCreatedAt: now,
+      cooldownUntil: null,
+      protocolVersion: String(payload.protocol_version || '1').slice(0, 16),
+      trustLevel: 'private',
+      statsJson: {},
+      lastHeartbeatAt: now,
+      rev: 1
+    });
+    return { ok: true, anonymous: true, credited: false, provider: publicView(row) };
   }
-  if (!existing.ownerUserId) {
+  if (!existing.anonymous && !existing.ownerUserId) {
     throw forbidden('算力节点未绑定归属用户');
   }
   await model().update(
     {
+      deviceCode: deviceCodeOf(payload.device_code) || existing.deviceCode || null,
       name: String(payload.node_name || existing.name || '').slice(0, 100),
       protocolVersion: String(payload.protocol_version || existing.protocolVersion || '1').slice(0, 16),
       modelsJson: stats,
@@ -186,7 +302,7 @@ async function register(token, payload = {}) {
     { where: { id: existing.id } }
   );
   await existing.reload();
-  return { ok: true, provider: publicView(existing) };
+  return { ok: true, anonymous: Boolean(existing.anonymous), credited: false, provider: publicView(existing) };
 }
 
 async function heartbeat(token, payload = {}) {
@@ -194,6 +310,14 @@ async function heartbeat(token, payload = {}) {
   row.lastHeartbeatAt = new Date();
   row.status = payload.paused ? 'paused' : 'online';
   const prev = parseJson(row.modelsJson);
+  const hasModelFields =
+    payload &&
+    (Array.isArray(payload.registered_models) ||
+      Array.isArray(payload.shared_models) ||
+      Array.isArray(payload.running_models) ||
+      Array.isArray(payload.lazy_load_models) ||
+      Array.isArray(payload.models));
+  const lists = hasModelFields ? modelListsFromPayload(payload, prev) : null;
   await model().update(
     {
       status: payload.paused ? 'paused' : 'online',
@@ -201,10 +325,13 @@ async function heartbeat(token, payload = {}) {
       modelsJson: {
         ...prev,
         hardware: payload.hardware || prev.hardware,
-        registered_models: Array.isArray(payload.registered_models) ? payload.registered_models : prev.registered_models,
-        shared_models: Array.isArray(payload.shared_models)
-          ? payload.shared_models
-          : (Array.isArray(payload.registered_models) ? payload.registered_models : (prev.shared_models || prev.registered_models || [])),
+        registered_models: lists ? lists.registered_models : prev.registered_models,
+        shared_models: lists ? lists.shared_models : prev.shared_models,
+        running_models: lists ? lists.running_models : prev.running_models,
+        lazy_load_models: lists ? lists.lazy_load_models : prev.lazy_load_models,
+        lazy_load_enabled:
+          payload.lazy_load_enabled !== undefined ? Boolean(payload.lazy_load_enabled) : prev.lazy_load_enabled,
+        version: payload.version || prev.version,
         accepting_jobs: Boolean(payload.accepting_jobs),
         load: payload.load || {},
         stats: payload.stats || {}
@@ -224,7 +351,11 @@ async function heartbeat(token, payload = {}) {
 
 function sharedModelsOf(row) {
   const json = parseJson(row.modelsJson);
-  const list = Array.isArray(json.shared_models) ? json.shared_models : (Array.isArray(json.registered_models) ? json.registered_models : []);
+  const list = Array.isArray(json.shared_models)
+    ? json.shared_models
+    : Array.isArray(json.registered_models)
+      ? json.registered_models
+      : [];
   return list.map(m => (typeof m === 'string' ? m : m?.key)).filter(Boolean);
 }
 
@@ -241,18 +372,19 @@ async function recoverExpiredLeases() {
   });
   for (const job of expired) {
     const attempts = Number(job.attempts) || 1;
-    const patch = attempts <= MAX_ATTEMPTS
-      ? requeuePatch(job, '上一节点租约超时，已退避回队')
-      : {
-          status: 'failed',
-          errorCode: 'RETROSIN_LEASE_EXPIRED',
-          errorText: '节点租约超时，且已达重派上限，任务终止',
-          finishedAt: now,
-          providerId: null,
-          leaseId: null,
-          leaseExpiresAt: null,
-          rev: (Number(job.rev) || 0) + 1
-        };
+    const patch =
+      attempts <= MAX_ATTEMPTS
+        ? requeuePatch(job, '上一节点租约超时，已退避回队')
+        : {
+            status: 'failed',
+            errorCode: 'RETROSIN_LEASE_EXPIRED',
+            errorText: '节点租约超时，且已达重派上限，任务终止',
+            finishedAt: now,
+            providerId: null,
+            leaseId: null,
+            leaseExpiresAt: null,
+            rev: (Number(job.rev) || 0) + 1
+          };
     await jobModel().update(patch, {
       where: { id: job.id, status: 'dispatching', leaseId: job.leaseId }
     });
@@ -266,6 +398,32 @@ async function recoverExpiredLeases() {
     });
     if (patch.status === 'failed') await maybeRefund(job, '租约超时且重派耗尽');
   }
+}
+
+/**
+ * 是否有其他在线且可接单的节点「正在运行」该模型。
+ * 用于懒加载模型兜底派单：只要还有节点以运行中方式提供该模型，就优先留给那个节点，不轻易让本节点现加载。
+ */
+async function hasOnlineRunningModel(excludeProviderId, modelKey) {
+  if (!modelKey) return false;
+  const freshAfter = new Date(Date.now() - HEARTBEAT_FRESH_S);
+  const rows = await model().findAll({
+    where: {
+      sharedEnabled: true,
+      status: 'online',
+      lastHeartbeatAt: { [Op.gte]: freshAfter },
+      ...(excludeProviderId ? { id: { [Op.ne]: excludeProviderId } } : {})
+    },
+    attributes: ['id', 'modelsJson', 'maxConcurrency'],
+    limit: 100
+  });
+  for (const r of rows) {
+    const js = parseJson(r.modelsJson);
+    if (js && js.accepting_jobs === false) continue;
+    const running = Array.isArray(js?.running_models) ? js.running_models : [];
+    if (running.includes(modelKey)) return true;
+  }
+  return false;
 }
 
 async function claim(token, payload = {}) {
@@ -283,15 +441,21 @@ async function claim(token, payload = {}) {
   if (statusJson.accepting_jobs === false) return empty('NODE_NOT_ACCEPTING');
   const shared = sharedModelsOf(row);
   if (!shared.length) return empty('NODE_NO_MODELS');
+  // 派单优先级：运行中模型（已加载就绪，可直接执行）> 支持懒加载的模型（需现加载，仅兜底）。
+  // 懒加载模型平时不派，除非当前没有任何在线节点以「运行中」方式提供该模型。
+  const runningModels = Array.isArray(statusJson.running_models) ? statusJson.running_models : [];
+  const lazyModels = Array.isArray(statusJson.lazy_load_models) ? statusJson.lazy_load_models : [];
 
-  // 先回收过期租约，否则僵尸租约会一直占用节点并发槽、阻断重派
+  // 先回收过期租约，否则僵尸租约会一直占用节点并发槽、阻断重派；
+  // 顺手兜底清理超期的社区结果（惰性过期，无需等定时任务）。
   await recoverExpiredLeases();
+  await resultService.sweepExpiredResults({ batchSize: 50 }).catch(() => {});
 
   // 节点级并发与日配额：防止单节点独占队列或刷分
   const active = await jobModel().count({
     where: { providerId: row.id, status: { [Op.in]: ['dispatching', 'running'] } }
   });
-  if (active >= Math.max(1, Number(row.maxConcurrency) || 1)) return empty('NODE_BUSY');
+  if (active >= Math.min(MAX_CONCURRENCY_CAP, Math.max(1, Number(row.maxConcurrency) || 1))) return empty('NODE_BUSY');
   const today = todayStr();
   const used = row.dailyDate === today ? Number(row.dailyUsed) || 0 : 0;
   const limit = Math.max(1, Number(row.dailyJobLimit) || 200);
@@ -310,19 +474,33 @@ async function claim(token, payload = {}) {
         { [Op.or]: [{ lastProviderId: null }, { lastProviderId: { [Op.ne]: row.id } }] }
       ]
     },
-    order: [['created_at', 'ASC']],
-    limit: 30
+    // 运行中模型的任务优先被看到：先取最近 60 条排队任务，再在内存中按「运行中 > 懒加载兜底」排序，
+    // 避免排在前面的懒加载任务把窗口占满、导致后面的运行中任务一直领不到。
+    order: [['created_at', 'DESC']],
+    limit: 60
   });
-  const candidates = jobs.filter(j => {
+  jobs.reverse();
+  const parsed = jobs.map(j => {
     const params = parseJson(j.paramsJson);
     const wanted = params.model || params.params?.model || null;
-    return !wanted || shared.includes(wanted);
+    return { job: j, wanted };
   });
-  if (!candidates.length) return empty('NO_MATCHING_JOB');
+  // ① 运行中模型可直接执行的任务优先（按创建时间先后）
+  const runningCandidates = parsed.filter(p => !p.wanted || runningModels.includes(p.wanted));
+  // ② 懒加载模型仅兜底：且没有其他在线节点以运行中方式提供该模型
+  const needLazy = [];
+  for (const p of parsed) {
+    if (!p.wanted || runningModels.includes(p.wanted)) continue;
+    if (!lazyModels.includes(p.wanted) && !shared.includes(p.wanted)) continue;
+    if (await hasOnlineRunningModel(row.id, p.wanted)) continue;
+    needLazy.push(p);
+  }
+  const ordered = runningCandidates.concat(needLazy);
+  if (!ordered.length) return empty('NO_MATCHING_JOB');
 
   // 原子占位：条件 UPDATE 由 MySQL 行锁保证只有一个节点能把 queued 改成 dispatching。
   // 抢不到的节点 affected=0，继续试下一个候选任务，绝不出现两个节点领到同一任务。
-  for (const candidate of candidates) {
+  for (const { job: candidate } of ordered) {
     const leaseId = newPublicId('lease');
     const leaseExpiresAt = new Date(Date.now() + LEASE_MS);
     const [affected] = await jobModel().update(
@@ -344,7 +522,7 @@ async function claim(token, payload = {}) {
           status: 'queued',
           providerId: null,
           rev: candidate.rev,
-          attempts: (Number(candidate.attempts) || 0),
+          attempts: Number(candidate.attempts) || 0,
           [Op.and]: [
             { [Op.or]: [{ leaseExpiresAt: null }, { leaseExpiresAt: { [Op.lt]: now } }] },
             { [Op.or]: [{ nextAttemptAt: null }, { nextAttemptAt: { [Op.lte]: now } }] },
@@ -354,10 +532,7 @@ async function claim(token, payload = {}) {
       }
     );
     if (affected !== 1) continue;
-    await model().update(
-      { dailyDate: today, dailyUsed: used + 1 },
-      { where: { id: row.id } }
-    );
+    await model().update({ dailyDate: today, dailyUsed: used + 1 }, { where: { id: row.id } });
     const params = parseJson(candidate.paramsJson);
     const claimedAttempts = (Number(candidate.attempts) || 0) + 1;
     await creditLog.writeEvent({
@@ -417,7 +592,7 @@ async function maybeRefund(job, reason) {
 }
 
 async function writeLedger({ row, job, providerJobId, status, durationMs = 0, credits = 0, modelName = '' }) {
-  if (!row.ownerUserId) return null; // 未绑定归属用户的节点不计贡献
+  if (row.anonymous || !row.ownerUserId) return null; // 匿名节点与未绑定归属用户的节点不计贡献、不记用户账本
   return ledgerModel().create({
     publicId: newPublicId('led'),
     providerId: row.id,
@@ -452,24 +627,28 @@ async function result(token, providerJobId, body = {}) {
   job.leaseExpiresAt = null;
   job.rev = (Number(job.rev) || 0) + 1;
   await job.save();
+  // 结果保留时长默认 3600s：不新增数据库列，过期由 result.service.js 依据 finishedAt + saveResult 判定；
+  // 节点再次领取/读路径/定时任务会在过期后清空 result_json（结果用后丢弃 + 超时过期）。
   let earned = 0;
-  if (!suspicious) {
-    earned = await creditService.earnFromCompute({
-      ownerUserId: row.ownerUserId,
-      job,
-      durationMs,
-      providerJobId
-    }).catch((err) => {
-      creditLog.writeEvent({
-        eventType: 'credit.earn_failed',
-        severity: 'error',
-        userId: row.ownerUserId,
-        jobPublicId: job.publicId,
-        providerId: row.id,
-        detail: { reason: String(err?.message || err).slice(0, 300) }
+  if (!suspicious && !row.anonymous && row.ownerUserId) {
+    earned = await creditService
+      .earnFromCompute({
+        ownerUserId: row.ownerUserId,
+        job,
+        durationMs,
+        providerJobId
+      })
+      .catch(err => {
+        creditLog.writeEvent({
+          eventType: 'credit.earn_failed',
+          severity: 'error',
+          userId: row.ownerUserId,
+          jobPublicId: job.publicId,
+          providerId: row.id,
+          detail: { reason: String(err?.message || err).slice(0, 300) }
+        });
+        return 0;
       });
-      return 0;
-    });
   }
   await writeLedger({
     row,
@@ -480,19 +659,22 @@ async function result(token, providerJobId, body = {}) {
     credits: earned,
     modelName: body.result?.model
   });
-  await creditLog.writeEvent({
-    eventType: suspicious ? 'provider.result_suspicious' : 'provider.result',
-    severity: suspicious ? 'warn' : 'info',
-    userId: row.ownerUserId,
-    jobPublicId: job.publicId,
-    providerId: row.id,
-    amount: earned,
-    detail: { durationMs, suspicious, credited: earned > 0, model: body.result?.model }
-  });
-  if (suspicious) {
-    cooldownNode(row, `结果耗时 ${durationMs}ms 低于下限 ${minMs}ms，不计分`);
-    return { ok: true, credited: false, reason: 'DURATION_BELOW_MIN' };
+  if (!row.anonymous && row.ownerUserId) {
+    await creditLog.writeEvent({
+      eventType: suspicious ? 'provider.result_suspicious' : 'provider.result',
+      severity: suspicious ? 'warn' : 'info',
+      userId: row.ownerUserId,
+      jobPublicId: job.publicId,
+      providerId: row.id,
+      amount: earned,
+      detail: { durationMs, suspicious, credited: earned > 0, model: body.result?.model }
+    });
   }
+  if (suspicious) {
+    if (!row.anonymous) cooldownNode(row, `结果耗时 ${durationMs}ms 低于下限 ${minMs}ms，不计分`);
+    return { ok: true, credited: false, reason: 'DURATION_BELOW_MIN', anonymous: Boolean(row.anonymous) };
+  }
+  if (row.anonymous) return { ok: true, credited: false, anonymous: true, reason: 'ANONYMOUS_NO_CREDIT' };
   await model().update({ cooldownUntil: null }, { where: { id: row.id } });
   return { ok: true, credited: earned > 0, earned_credits: earned };
 }
@@ -520,7 +702,8 @@ async function fail(token, providerJobId, body = {}) {
     return { ok: true, requeued: true, attempts };
   }
 
-  const code = String(body.error_code || body.errorCode || '').toUpperCase() ||
+  const code =
+    String(body.error_code || body.errorCode || '').toUpperCase() ||
     (retriable ? 'RETROSIN_RETRY_EXHAUSTED' : 'RETROSIN_INVALID_TASK');
   job.status = 'failed';
   job.errorCode = code.slice(0, 64);
@@ -580,17 +763,23 @@ async function release(token, providerJobId, body = {}) {
 // 用户侧查询与贡献判定
 // ---------------------------------------------------------------------------
 async function contribution(userId) {
-  const entries = await ledgerModel().findAll({ where: { ownerUserId: userId }, order: [['created_at', 'DESC']], limit: 100 });
-  const plain = entries.map(e => e.toJSON ? e.toJSON() : e);
+  const entries = await ledgerModel().findAll({
+    where: { ownerUserId: userId },
+    order: [['created_at', 'DESC']],
+    limit: 100
+  });
+  const plain = entries.map(e => (e.toJSON ? e.toJSON() : e));
   const done = plain.filter(e => e.status === 'done');
   const suspicious = plain.filter(e => e.status === 'suspicious');
   const credits = done.reduce((s, e) => s + Number(e.credits || 0), 0);
   const durationMs = done.reduce((s, e) => s + Number(e.durationMs || e.duration_ms || 0), 0);
-  const providers = await model().findAll({ where: { ownerUserId: userId } });
+  const providers = await model().findAll({ where: { ownerUserId: userId, anonymous: false } });
   const today = todayStr();
   const pviews = providers.map(p => {
     const view = publicView(p);
-    const ageDays = p.tokenCreatedAt ? Math.floor((Date.now() - new Date(p.tokenCreatedAt).getTime()) / 86400000) : null;
+    const ageDays = p.tokenCreatedAt
+      ? Math.floor((Date.now() - new Date(p.tokenCreatedAt).getTime()) / 86400000)
+      : null;
     return {
       ...view,
       tokenAgeDays: ageDays,
@@ -600,7 +789,9 @@ async function contribution(userId) {
       cooldownUntil: p.cooldownUntil || null
     };
   });
-  const online = pviews.filter(p => p.sharedEnabled && p.lastHeartbeatAt && Date.now() - new Date(p.lastHeartbeatAt).getTime() <= HEARTBEAT_FRESH_S);
+  const online = pviews.filter(
+    p => p.sharedEnabled && p.lastHeartbeatAt && Date.now() - new Date(p.lastHeartbeatAt).getTime() <= HEARTBEAT_FRESH_S
+  );
   const sharedModels = [...new Set(online.flatMap(sharedModelsOf))];
   return {
     credits: Math.round(credits * 100) / 100,
@@ -622,12 +813,14 @@ async function isContributor(userId, options = {}) {
   return false;
 }
 
-export { isRetriableFailure, MAX_ATTEMPTS, RETRY_DELAY_MS };
+export { isRetriableFailure, MAX_ATTEMPTS, RETRY_DELAY_MS, MAX_CONCURRENCY_CAP, hasOnlineRunningModel };
 
-export default {
+const providerService = {
   hashToken,
   authenticateNode,
   publicView,
+  hasOnlineRunningModel,
+  MAX_CONCURRENCY_CAP,
   register,
   heartbeat,
   claim,
@@ -638,3 +831,5 @@ export default {
   contribution,
   isContributor
 };
+
+export default providerService;

@@ -6,7 +6,11 @@ const defineProvider = (sequelize, DataTypes) => {
     {
       id: { type: DataTypes.BIGINT, primaryKey: true, autoIncrement: true },
       publicId: { type: DataTypes.STRING(32), allowNull: false, field: 'public_id' },
-      ownerUserId: { type: DataTypes.BIGINT, allowNull: false, field: 'owner_user_id' },
+      ownerUserId: { type: DataTypes.BIGINT, allowNull: true, field: 'owner_user_id' },
+      anonymous: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+      deviceCode: { type: DataTypes.STRING(64), allowNull: true, field: 'device_code' },
+      directEnabled: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, field: 'direct_enabled' },
+      lastDirectAt: { type: DataTypes.DATE, allowNull: true, field: 'last_direct_at' },
       name: { type: DataTypes.STRING(100), allowNull: false, defaultValue: '' },
       tokenHash: { type: DataTypes.STRING(128), allowNull: true, field: 'token_hash' },
       mode: { type: DataTypes.STRING(16), allowNull: false, defaultValue: 'pull' },
@@ -32,7 +36,11 @@ const defineProvider = (sequelize, DataTypes) => {
       timestamps: true,
       underscored: true,
       paranoid: true,
-      indexes: [{ unique: true, fields: ['public_id'], name: 'uk_retrosyn_provider_public_id' }]
+      indexes: [
+        { unique: true, fields: ['public_id'], name: 'uk_retrosyn_provider_public_id' },
+        { fields: ['owner_user_id', 'anonymous'], name: 'idx_provider_owner_anon' },
+        { fields: ['device_code'], name: 'idx_provider_device_code' }
+      ]
     }
   );
   registerDeleteVersionHooks(Provider);

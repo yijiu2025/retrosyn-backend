@@ -1,7 +1,7 @@
 /**
  * 统一定时任务调度器
  *
- * 集中管理后台定时任务（session 清理、未来可扩展其他维护任务）。
+ * 集中管理后台定时任务（session 清理、节点上报清理、积分守恒巡检等）。
  * 任务频率与开关从 data/scheduler_config.json 读取（参考 firewall_config.json 的本地文件模式）。
  *
  * 设计：
@@ -52,7 +52,12 @@ const DEFAULT_CONFIG = {
     // 运维可在 data/scheduler_config.json 调 retentionDays 或设 enabled:false 关闭。
     'audit-log-cleanup': { enabled: true, intervalHours: 24, retentionDays: 365, batchSize: 1000 },
     // RetroSyn 积分守恒巡检：每小时校验总获取/总消耗/总充值/总余额，异常立即告警
-    'retrosyn-credit-reconcile': { enabled: true, intervalHours: 1 }
+    'retrosyn-credit-reconcile': { enabled: true, intervalHours: 1 },
+    // RetroSyn 节点异常上报每日清理：物理删除过期上报（同时释放 device_code+错误指纹去重键）
+    'retrosyn-node-report-cleanup': { enabled: true, intervalHours: 24, retentionDays: 30, batchSize: 2000 },
+    // RetroSyn 社区作业结果过期清理：兜底清空超过保留时长仍未读取的共享算力结果
+    // （读路径与节点领取路径另有惰性过期，保证「及时过期」；本任务只做长期残留兜底）
+    'retrosyn-community-result-expire': { enabled: true, intervalHours: 1, batchSize: 500 }
   }
 };
 

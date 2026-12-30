@@ -3,13 +3,13 @@
  *
  * - 贡献总览：展示「谁提供了算力 / 贡献多少 / 是否有资格使用受限服务」
  * - 算力节点：由已登录用户签发节点令牌（哈希入库，明文仅返回一次），归属 owner_user_id
- * - 模型 Key：通过模型侧管理 API 按 external_uid 签发/复用专属 Key，实现用量按用户归属
+ * - 云端与模型节点通信所需的密钥由用户主动登录获取，不保存静态服务端令牌
  */
 import { registerGroupMetadata, registerSecureRoute } from '../../guard.js';
 import providerService from '../../../app/retrosyn/services/provider.service.js';
 import entitlement from '../../../app/retrosyn/services/entitlement.service.js';
 import { getModel } from '../../../framework/persistence/db/index.js';
-import { badRequest, notFound } from '../../../app/retrosyn/utils/errors.js';
+import { notFound } from '../../../app/retrosyn/utils/errors.js';
 import { newPublicId } from '../../../app/retrosyn/utils/public-id.js';
 import { withFail } from '../../../app/retrosyn/utils/respond.js';
 import { RETROSYN_PERMISSIONS as P } from '../../../app/retrosyn/permission/index.js';
@@ -18,12 +18,10 @@ function providerModel() {
   return getModel('retrosyn.Provider');
 }
 
-function inferBaseUrl() {
-  return (process.env.RETROSIN_INFER_URL || 'http://127.0.0.1:8001').replace(/\/$/, '');
-}
-
 function ownNode(userId, publicId) {
-  return providerModel().findOne({ where: { ownerUserId: userId, publicId: String(publicId || '') } });
+  return providerModel().findOne({
+    where: { ownerUserId: userId, anonymous: false, publicId: String(publicId || '') }
+  });
 }
 
 async function registerContributionRoutes(fastify) {
@@ -64,6 +62,7 @@ async function registerContributionRoutes(fastify) {
     requirePermission: P.PROVIDER.SHARE,
     handler: withFail(async (request, reply) => {
       const user = request.state.user;
+      // 节点名称由系统按主机名分配：这里不再接受自定义（仅保留默认值兼容旧客户端）
       const name = String(request.body?.name || '我的算力节点').slice(0, 100);
       const plain = 'nsk_' + newPublicId('node').replace(/_/g, '');
       const dailyJobLimit = Math.max(1, Math.min(10000, Number(request.body?.dailyJobLimit) || 200));
@@ -109,8 +108,11 @@ async function registerContributionRoutes(fastify) {
       if (body.name !== undefined) row.name = String(body.name).slice(0, 100) || row.name;
       if (body.sharedEnabled !== undefined) row.sharedEnabled = Boolean(body.sharedEnabled);
       if (body.idleOnly !== undefined) row.idleOnly = Boolean(body.idleOnly);
-      if (body.maxConcurrency !== undefined) row.maxConcurrency = Math.max(1, Math.min(16, Number(body.maxConcurrency) || 1));
-      if (body.dailyJobLimit !== undefined) row.dailyJobLimit = Math.max(1, Math.min(10000, Number(body.dailyJobLimit) || 200));
+      // 社区任务并发上限 ≤ 2：防止个别节点一次接走太多任务却来不及执行，耽误其他用户
+      if (body.maxConcurrency !== undefined)
+        row.maxConcurrency = Math.max(1, Math.min(2, Number(body.maxConcurrency) || 1));
+      if (body.dailyJobLimit !== undefined)
+        row.dailyJobLimit = Math.max(1, Math.min(10000, Number(body.dailyJobLimit) || 200));
       row.rev = (row.rev || 0) + 1;
       await row.save();
       return reply.result.success('更新成功', providerService.publicView(row));
@@ -150,49 +152,6 @@ async function registerContributionRoutes(fastify) {
       if (!row) throw notFound('节点不存在');
       await row.destroy();
       return reply.result.success('删除成功', { deleted: true, publicId: row.publicId });
-    })
-  });
-
-  registerSecureRoute(fastify, {
-    name: 'retrosynBindModelKey',
-    alias: '绑定个人模型 Key',
-    method: 'POST',
-    url: '/model-access/key',
-    requireLogin: true,
-    requirePermission: P.COMPUTE.PROFILE,
-    handler: withFail(async (request, reply) => {
-      const adminToken = process.env.RETROSIN_ADMIN_API_TOKEN || '';
-      if (!adminToken) throw badRequest('模型侧未配置 RETROSIN_ADMIN_API_TOKEN，无法自动签发个人 Key');
-      const user = request.state.user;
-      let url;
-      try {
-        url = new URL(`${inferBaseUrl()}/admin/api/users/by-external`);
-      } catch {
-        throw badRequest('RETROSIN_INFER_URL 非法');
-      }
-      if (url.protocol !== 'http:' && url.protocol !== 'https:') throw badRequest('RETROSIN_INFER_URL 只允许 http/https');
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
-        body: JSON.stringify({
-          external_uid: String(user.uid || ''),
-          name: String(user.username || user.uid || '').slice(0, 60),
-          rotate: Boolean(request.body?.rotate)
-        }),
-        signal: AbortSignal.timeout(10000)
-      });
-      const text = await res.text();
-      let data = {};
-      try { data = JSON.parse(text); } catch { data = { error: text }; }
-      if (!res.ok || data.ok === false) {
-        throw badRequest(`模型侧签发 Key 失败：${data.error || data.message || res.status}`);
-      }
-      return reply.result.success('获取成功', {
-        key: data.key || null,
-        reused: Boolean(data.reused),
-        external_uid: String(user.uid || ''),
-        model_user: data.user || null
-      });
     })
   });
 }

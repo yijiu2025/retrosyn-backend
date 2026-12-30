@@ -1,8 +1,7 @@
 import { registerGroupMetadata, registerSecureRoute } from '../../guard.js';
 import { checkPayload } from '../../../app/retrosyn/services/restricted.service.js';
-import { requestInfer, requestInferMultipart } from '../../../app/retrosyn/services/inference-client.js';
+import { requestInfer } from '../../../app/retrosyn/services/inference-client.js';
 import { badRequest } from '../../../app/retrosyn/utils/errors.js';
-import { RETROSYN_PERMISSIONS as P } from '../../../app/retrosyn/permission/index.js';
 import { withFail } from '../../../app/retrosyn/utils/respond.js';
 
 async function registerChemRoutes(fastify) {
@@ -14,7 +13,6 @@ async function registerChemRoutes(fastify) {
     enabled: true,
     requireLogin: false
   });
-
 
   registerSecureRoute(fastify, {
     name: 'retrosynChemParse',
@@ -76,31 +74,7 @@ async function registerChemRoutes(fastify) {
     })
   });
 
-  registerSecureRoute(fastify, {
-    name: 'retrosynChemOcr',
-    alias: '拍照 OCR 识别',
-    method: 'POST',
-    url: '/chem/ocr',
-    requireLogin: true,
-    requirePermission: P.JOB.RUN,
-    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
-    handler: withFail(async (request, reply) => {
-      if (typeof request.file !== 'function') throw badRequest('请使用 multipart/form-data 上传图片');
-      const file = await request.file();
-      if (!file) throw badRequest('没有收到图片文件');
-      const buffer = await file.toBuffer();
-      if (!buffer || buffer.length === 0) throw badRequest('图片为空');
-      if (buffer.length > 10 * 1024 * 1024) throw badRequest('图片不能超过 10MB');
-      const data = await requestInferMultipart('/v1/chem/ocr', {
-        buffer,
-        mimetype: file.mimetype,
-        filename: file.filename || 'image.jpg',
-        timeoutMs: 60000,
-        externalUid: String(request.state.user?.uid || '')
-      });
-      return reply.result.success('识别完成', data);
-    })
-  });
+  // OCR 由前端浏览器本地完成（tesseract.js），不经过云端或模型服务。
 
   registerSecureRoute(fastify, {
     name: 'retrosynCheckRestricted',

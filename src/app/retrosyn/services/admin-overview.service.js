@@ -34,6 +34,15 @@ function parseJson(value, fallback) {
   }
 }
 
+function modelKeysOf(modelsJson, field) {
+  const obj = parseJson(modelsJson, {});
+  const list = Array.isArray(obj[field]) ? obj[field] : [];
+  return list
+    .map(item => (typeof item === 'string' ? item : item?.key || item?.name || item?.model || item?.id || ''))
+    .map(String)
+    .filter(Boolean);
+}
+
 /**
  * provider_agent 上报的 modelsJson 是对象（含 registered_models / shared_models / hardware），
  * 模型项形如 { key, label, ... }；兼容早期字符串数组与 { name/model/id } 形状。
@@ -42,10 +51,13 @@ function reportedModelKeys(modelsJson) {
   const obj = parseJson(modelsJson, {});
   const list = Array.isArray(obj)
     ? obj
-    : (Array.isArray(obj.shared_models) ? obj.shared_models
-      : (Array.isArray(obj.registered_models) ? obj.registered_models : []));
+    : Array.isArray(obj.shared_models)
+      ? obj.shared_models
+      : Array.isArray(obj.registered_models)
+        ? obj.registered_models
+        : [];
   return list
-    .map(item => (typeof item === 'string' ? item : (item?.key || item?.name || item?.model || item?.id || '')))
+    .map(item => (typeof item === 'string' ? item : item?.key || item?.name || item?.model || item?.id || ''))
     .map(String)
     .filter(Boolean);
 }
@@ -64,19 +76,50 @@ async function overview() {
     providerModel().findAll({
       where: ACTIVE,
       attributes: [
-        'id', 'publicId', 'ownerUserId', 'name', 'mode', 'status', 'sharedEnabled', 'idleOnly',
-        'modelsJson', 'maxConcurrency', 'protocolVersion', 'lastHeartbeatAt', 'trustLevel',
-        'statsJson', 'dailyJobLimit', 'dailyUsed', 'dailyDate', 'cooldownUntil',
-        'createdAt', 'updatedAt'
+        'id',
+        'publicId',
+        'ownerUserId',
+        'name',
+        'mode',
+        'status',
+        'sharedEnabled',
+        'idleOnly',
+        'modelsJson',
+        'maxConcurrency',
+        'protocolVersion',
+        'lastHeartbeatAt',
+        'trustLevel',
+        'statsJson',
+        'dailyJobLimit',
+        'dailyUsed',
+        'dailyDate',
+        'cooldownUntil',
+        'createdAt',
+        'updatedAt'
       ],
-      order: [['lastHeartbeatAt', 'DESC'], ['id', 'DESC']]
+      order: [
+        ['lastHeartbeatAt', 'DESC'],
+        ['id', 'DESC']
+      ]
     }),
     jobModel().findAll({
       where: { ...ACTIVE, status: ['queued', 'running'] },
       attributes: [
-        'id', 'publicId', 'userId', 'kind', 'provider', 'providerId', 'status',
-        'paramsJson', 'progressJson', 'attempts', 'queueExpiresAt', 'leaseExpiresAt',
-        'createdAt', 'startedAt', 'finishedAt'
+        'id',
+        'publicId',
+        'userId',
+        'kind',
+        'provider',
+        'providerId',
+        'status',
+        'paramsJson',
+        'progressJson',
+        'attempts',
+        'queueExpiresAt',
+        'leaseExpiresAt',
+        'createdAt',
+        'startedAt',
+        'finishedAt'
       ],
       order: [['createdAt', 'ASC']],
       limit: 100
@@ -95,7 +138,17 @@ async function overview() {
     }),
     ledgerModel().findAll({
       where: ACTIVE,
-      attributes: ['id', 'model', 'kind', 'status', 'credits', 'durationMs', 'createdAt', 'providerId', 'consumerUserId'],
+      attributes: [
+        'id',
+        'model',
+        'kind',
+        'status',
+        'credits',
+        'durationMs',
+        'createdAt',
+        'providerId',
+        'consumerUserId'
+      ],
       order: [['id', 'DESC']],
       limit: 20,
       raw: true
@@ -112,7 +165,10 @@ async function overview() {
         [fn('AVG', col('duration_ms')), 'avgDurationMs']
       ],
       group: ['model'],
-      order: [[fn('COUNT', col('id')), 'DESC'], ['model', 'ASC']],
+      order: [
+        [fn('COUNT', col('id')), 'DESC'],
+        ['model', 'ASC']
+      ],
       limit: 50,
       raw: true
     }),
@@ -123,7 +179,10 @@ async function overview() {
     }),
     ledgerModel().findAll({
       where: ACTIVE,
-      attributes: [[fn('COUNT', col('id')), 'requests'], [fn('SUM', col('credits')), 'credits']],
+      attributes: [
+        [fn('COUNT', col('id')), 'requests'],
+        [fn('SUM', col('credits')), 'credits']
+      ],
       raw: true
     })
   ]);
@@ -140,8 +199,9 @@ async function overview() {
     return {
       id: Number(p.id),
       publicId: p.publicId,
-      ownerUserId: Number(p.ownerUserId),
-      ownerUsername: userNames.get(Number(p.ownerUserId)) || null,
+      ownerUserId: p.ownerUserId == null ? null : Number(p.ownerUserId),
+      ownerUsername: p.ownerUserId == null ? null : userNames.get(Number(p.ownerUserId)) || null,
+      anonymous: Boolean(p.anonymous),
       name: p.name,
       mode: p.mode,
       status: p.status,
@@ -149,6 +209,9 @@ async function overview() {
       sharedEnabled: Boolean(p.sharedEnabled),
       idleOnly: Boolean(p.idleOnly),
       models: reportedModelKeys(p.modelsJson),
+      runningModels: modelKeysOf(p.modelsJson, 'running_models'),
+      lazyLoadModels: modelKeysOf(p.modelsJson, 'lazy_load_models'),
+      lazyLoadEnabled: Boolean(parseJson(p.modelsJson, {}).lazy_load_enabled),
       maxConcurrency: p.maxConcurrency,
       protocolVersion: p.protocolVersion,
       lastHeartbeatAt: p.lastHeartbeatAt,
@@ -226,6 +289,7 @@ async function overview() {
       usersRecent7d,
       providersTotal: providers.length,
       providersOnline: providers.filter(p => p.online).length,
+      providersAnonymous: providers.filter(p => p.anonymous).length,
       modelsReported: reportedModels.size,
       jobsQueued: statusCounts.queued || 0,
       jobsRunning: statusCounts.running || 0,
@@ -252,4 +316,6 @@ async function overview() {
   };
 }
 
-export default { overview };
+const adminOverviewService = { overview };
+
+export default adminOverviewService;

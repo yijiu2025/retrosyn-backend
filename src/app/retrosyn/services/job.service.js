@@ -5,9 +5,49 @@ import { assertNotRestricted } from './restricted.service.js';
 import { requestInfer } from './inference-client.js';
 import entitlement from './entitlement.service.js';
 import creditService from './credit.service.js';
+import resultState from './result.service.js';
 
+/** 兼容 MySQL 把 JSON 列建成 longtext 的情况：输出前统一还原成对象/数组 */
+function parseMaybeJson(value) {
+  if (value == null) return value;
+  if (typeof value !== 'string') return value;
+  const text = value.trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return value;
+  }
+}
+
+/** 归一化作业输出里所有 JSON 字段（数据库可能返回字符串） */
+function normalizeJsonFields(out) {
+  if (!out || typeof out !== 'object') return out;
+  if ('resultJson' in out) out.resultJson = parseMaybeJson(out.resultJson);
+  if ('paramsJson' in out) out.paramsJson = parseMaybeJson(out.paramsJson);
+  if ('progressJson' in out) out.progressJson = parseMaybeJson(out.progressJson);
+  return out;
+}
+
+/** 作业列表/提交等入口统一剔除大字段结果，只暴露结果状态，结果请走 GET /jobs/:id */
 function cleanJob(row) {
-  return row.toJSON ? row.toJSON() : row;
+  const out = row.toJSON ? row.toJSON() : { ...row };
+  normalizeJsonFields(out);
+  if (out && typeof out === 'object') {
+    delete out.resultJson;
+    delete out.result_json;
+  }
+  return out;
+}
+
+/** 给输出附加结果生命周期状态（过期/可用/无），不泄漏原始结果内容 */
+function withResultState(out, row) {
+  const st = resultState.describe(row);
+  out.resultState = st.state;
+  out.resultExpired = st.state === 'expired';
+  out.resultExpiresAt = st.expiresAt;
+  out.resultSaved = resultState.isSaved(row);
+  return out;
 }
 
 class JobService {
@@ -19,14 +59,30 @@ class JobService {
     const where = { userId: user.userId };
     if (query.status) where.status = query.status;
     const rows = await this.model().findAll({ where, order: [['created_at', 'DESC']], limit: 50 });
-    return { items: rows.map(cleanJob) };
+    return {
+      items: rows.map(row => {
+        const out = cleanJob(row);
+        // 已完成作业先做惰性过期，再给出结果状态（不返回 resultJson 内容）
+        return withResultState(out, row);
+      })
+    };
   }
 
   async get(user, publicId) {
     const row = await this.model().findOne({ where: { userId: user.userId, publicId } });
     if (!row) throw notFound('作业不存在');
-    const out = cleanJob(row);
-    if (row.providerJobId && ['queued', 'running', 'dispatching'].includes(row.status) && row.provider !== 'community') {
+
+    // 社区作业：先惰性过期（超过 TTL 直接清空结果并标记）
+    if (row.provider === 'community') {
+      await resultState.expireIfNeeded(row);
+    }
+
+    const out = normalizeJsonFields(row.toJSON ? row.toJSON() : { ...row });
+    if (
+      row.providerJobId &&
+      ['queued', 'running', 'dispatching'].includes(row.status) &&
+      row.provider !== 'community'
+    ) {
       try {
         const state = await requestInfer(`/v1/jobs/${row.providerJobId}`, {
           externalUid: String(user.uid || '')
@@ -35,10 +91,14 @@ class JobService {
           status: state.status || row.status,
           progressJson: state.progress || row.progressJson,
           resultJson: state.result ?? row.resultJson,
-          errorText: state.error ? (typeof state.error === 'string' ? state.error : JSON.stringify(state.error)) : row.errorText
+          errorText: state.error
+            ? typeof state.error === 'string'
+              ? state.error
+              : JSON.stringify(state.error)
+            : row.errorText
         };
         // 默认不入库：结果直接返回前端；仅用户显式同意保存（saveResult）时落库
-        const persist = Boolean(row.paramsJson?.saveResult);
+        const persist = Boolean(resultState.paramsOf(row).saveResult);
         if (persist) {
           row.status = fresh.status;
           row.progressJson = fresh.progressJson;
@@ -51,6 +111,31 @@ class JobService {
       } catch {
         // provider 暂不可达时保留本地状态，下次轮询再试
       }
+    }
+
+    // 社区作业结果生命周期：未显式保存的结果「用后丢弃」——本次响应交付后清空 resultJson；
+    // 显式保存（saveResult）或未过期且仍被读取的结果才返回，超过 TTL 的直接标记过期且不返回。
+    if (row.provider === 'community') {
+      out.resultState = resultState.describe(row).state;
+      out.resultExpired = out.resultState === 'expired';
+      out.resultExpiresAt = resultState.describe(row).expiresAt;
+      out.resultSaved = resultState.isSaved(row);
+      const deliverable = resultState.describe(row).state === 'available' && row.resultJson != null;
+      if (deliverable && !resultState.isSaved(row)) {
+        // 用后丢弃：读取即视为已使用，落库清空，后续轮询/刷新不再返回
+        row.resultJson = null;
+        row.rev = (Number(row.rev) || 0) + 1;
+        await row.save().catch(() => {});
+        out.resultJson = out.resultJson ?? null;
+        out.resultDiscarded = true;
+      } else {
+        out.resultDiscarded = false;
+      }
+      return out;
+    }
+
+    if (row.resultJson == null) {
+      // 非社区作业（本地直连）：结果由本地服务直返，云端默认不留存
     }
     return out;
   }
@@ -71,7 +156,8 @@ class JobService {
     // 先按服务端报价预扣积分，余额不足直接拒绝（402），不创建作业
     const publicId = newPublicId('job');
     const { cost } = await creditService.spendForJob(user.userId, { ...payload, kind }, publicId);
-    const saveResult = Boolean(payload.saveResult);
+    // 兼容前端 snake_case（save_result）与 camelCase（saveResult）
+    const saveResult = Boolean(payload.saveResult ?? payload.save_result);
     let row;
     try {
       row = await this.model().create({
@@ -92,11 +178,15 @@ class JobService {
       throw err;
     }
 
-    // 社区作业：入队等待贡献算力的节点通过 /provider/claim 领走
+    // 社区作业：入队等待贡献算力的节点通过 /provider/claim 领走。
+    // 必须保留完整执行参数（smiles/preset/algorithm 等）供节点领取后执行；
+    // 是否保留结果到云端只由用户的 save_result 决定，不再强制 saveResult=true（用完即弃是默认行为）。
     if (provider === 'community') {
-      row.paramsJson = { ...payload, saveResult: true };
+      row.paramsJson = { ...payload, saveResult };
       await row.save();
-      return { ...cleanJob(row), creditCost: cost };
+      const out = cleanJob(row);
+      withResultState(out, row);
+      return { ...out, creditCost: cost };
     }
 
     try {
@@ -115,7 +205,13 @@ class JobService {
       row.errorCode = err.code || 'RETROSIN_INFER_ERROR';
       row.errorText = err.message;
       row.finishedAt = new Date();
-      await creditService.refundForJob({ userId: user.userId, jobId: row.id, publicId, cost, reason: '推理服务不可用' });
+      await creditService.refundForJob({
+        userId: user.userId,
+        jobId: row.id,
+        publicId,
+        cost,
+        reason: '推理服务不可用'
+      });
       row.creditRefunded = true;
       await row.save();
     }
@@ -138,7 +234,13 @@ class JobService {
     row.status = 'cancelled';
     row.finishedAt = new Date();
     if (creditService.toNum(row.creditCost) > 0 && !row.creditRefunded) {
-      await creditService.refundForJob({ userId: user.userId, jobId: row.id, publicId: row.publicId, cost: row.creditCost, reason: '用户取消' });
+      await creditService.refundForJob({
+        userId: user.userId,
+        jobId: row.id,
+        publicId: row.publicId,
+        cost: row.creditCost,
+        reason: '用户取消'
+      });
       row.creditRefunded = true;
     }
     await row.save();
@@ -149,7 +251,7 @@ class JobService {
   async saveResult(user, publicId, explicitResult = null) {
     const row = await this.model().findOne({ where: { userId: user.userId, publicId } });
     if (!row) throw notFound('作业不存在');
-    let result = explicitResult || row.resultJson;
+    let result = explicitResult || parseMaybeJson(row.resultJson);
     if (!result && row.providerJobId && row.provider !== 'community') {
       const state = await requestInfer(`/v1/jobs/${row.providerJobId}`, {
         externalUid: String(user.uid || '')
@@ -158,11 +260,14 @@ class JobService {
       row.progressJson = state.progress || row.progressJson;
       row.status = state.status || row.status;
     }
-    row.paramsJson = { ...(row.paramsJson || {}), saveResult: true };
+    row.paramsJson = { ...resultState.paramsOf(row), saveResult: true };
     row.resultJson = result;
     await row.save();
-    return cleanJob(row);
+    const out = normalizeJsonFields(row.toJSON ? row.toJSON() : { ...row });
+    return withResultState(out, row);
   }
 }
 
-export default new JobService();
+const jobService = new JobService();
+
+export default jobService;

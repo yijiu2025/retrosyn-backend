@@ -22,7 +22,8 @@ function isPrivateIpv6(ip) {
   const value = ip.toLowerCase();
   if (value === '::' || value === '::1') return true;
   if (value.startsWith('fc') || value.startsWith('fd')) return true;
-  if (value.startsWith('fe8') || value.startsWith('fe9') || value.startsWith('fea') || value.startsWith('feb')) return true;
+  if (value.startsWith('fe8') || value.startsWith('fe9') || value.startsWith('fea') || value.startsWith('feb'))
+    return true;
   if (value.startsWith('ff')) return true;
   if (value.startsWith('2001:db8:')) return true;
   if (value.startsWith('::ffff:')) {
@@ -75,4 +76,24 @@ async function assertSafeExternalUrl(raw) {
   return url.toString().replace(/\/$/, '');
 }
 
-export { assertSafeExternalUrl, isPrivateIpv4, isPrivateIpv6, isBlockedHost };
+/**
+ * 直连用户自有模型设备的地址校验：
+ * - 用户自部署设备常位于内网 / 局域网 / 127.0.0.1，因此不套用对外 URL 的公网 SSRF 限制；
+ * - 仅允许 http/https、无凭据与 fragment，最大长度受控；
+ * - 实际调用还要求节点令牌鉴权，且目标必须是该用户绑定的自有节点。
+ */
+function assertDirectDeviceUrl(raw) {
+  let url;
+  try {
+    url = new URL(String(raw || ''));
+  } catch {
+    throw badRequest('设备地址格式非法，需为 http(s)://主机:端口');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw badRequest('设备地址只允许 http/https');
+  if (url.username || url.password || url.hash) throw badRequest('设备地址不允许包含凭据或片段');
+  if (url.pathname !== '/' || url.search) throw badRequest('设备地址只支持 http(s)://主机:端口');
+  if (String(url).length > 300) throw badRequest('设备地址过长');
+  return url.toString().replace(/\/$/, '');
+}
+
+export { assertSafeExternalUrl, assertDirectDeviceUrl, isPrivateIpv4, isPrivateIpv6, isBlockedHost };

@@ -1,1 +1,0 @@
-import{e as u}from"./main-h44TfsjZ.js";import{o as l,d as f,e as r,w as i}from"./_plugin-vue_export-helper-BvyJPVXn.js";function c(o){const t=u();let e="",a=!1;l(()=>{e=t.fullPath,a=!0}),f(()=>{a=!0,t.fullPath!==e&&(e=t.fullPath,o())}),r(()=>{a=!1}),i(()=>t.fullPath,s=>{a&&(e=s)},{flush:"post"})}export{c as u};

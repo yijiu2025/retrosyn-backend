@@ -14,6 +14,7 @@ import { getModel } from '../../../persistence/db/index.js';
 import { getStore } from '../../../persistence/redis/index.js';
 import { userRefreshStore } from './session-store.js';
 import { checkAppAccess } from '../permission/app-access.js';
+import { resolveLoginClient, resolveLoginDeviceCode } from '../device/device.js';
 import { log } from '../../../support/log/index.js';
 import {
   signCookie,
@@ -137,6 +138,8 @@ async function bindSessionToCookie(sessionToken, request, reply) {
       deviceType: sessionData.deviceType,
       userAgent: request.headers['user-agent'] || '',
       rememberMe: sessionData.rememberMe,
+      loginClient: resolveLoginClient(request),
+      deviceCode: resolveLoginDeviceCode(request),
       reply
     });
     // sid/sid_r cookie 由 createSession 下发；仅 rememberMe=true 时写凭证 cookie 供免切

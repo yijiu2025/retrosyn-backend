@@ -86,7 +86,7 @@ async function writeEvent({ eventType, severity = 'info', userId = null, jobPubl
   }
 }
 
-async function listEvents({ eventType = '', severity = '', userId = null, jobPublicId = '', limit = 100 } = {}) {
+async function listEvents({ eventType = '', severity = '', userId = null, jobPublicId = '', excludeEventTypes = [], limit = 100 } = {}) {
   const M = eventModel();
   if (!M) return [];
   const where = {};
@@ -94,6 +94,10 @@ async function listEvents({ eventType = '', severity = '', userId = null, jobPub
   if (severity) where.severity = String(severity).slice(0, 12);
   if (userId) where.userId = Number(userId);
   if (jobPublicId) where.jobPublicId = String(jobPublicId).slice(0, 64);
+  const excluded = (Array.isArray(excludeEventTypes) ? excludeEventTypes : [excludeEventTypes])
+    .map(t => String(t || '').trim().slice(0, 48))
+    .filter(Boolean);
+  if (excluded.length && !eventType) where.eventType = { [Op.notIn]: excluded };
   const rows = await M.findAll({
     where,
     order: [['created_at', 'DESC'], ['id', 'DESC']],
@@ -112,4 +116,6 @@ async function listEvents({ eventType = '', severity = '', userId = null, jobPub
   }));
 }
 
-export default { log, writeEvent, listEvents, emit };
+const creditLog = { log, writeEvent, listEvents, emit };
+
+export default creditLog;

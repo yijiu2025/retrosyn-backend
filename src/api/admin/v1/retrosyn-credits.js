@@ -2,10 +2,11 @@
  * RetroSyn 积分管理（仅管理员，独立权限码 retrosyn:admin:config）
  *
  * - GET  /admin/v1/retrosyn/credits?userId=        查看指定用户积分余额与流水
+ * - GET  /admin/v1/retrosyn/credits/users          按用户名/邮箱/ID 搜索已注册用户（含积分余额）
  * - POST /admin/v1/retrosyn/credits/topup          为指定用户充值积分（带操作者审计）
  * - GET  /admin/v1/retrosyn/credits/reconcile      总获取/总消耗/总充值/总余额守恒对账历史
  * - POST /admin/v1/retrosyn/credits/reconcile/run  立即执行一次全量守恒巡检
- * - GET  /admin/v1/retrosyn/credits/events         查询积分/派单审计事件日志
+ * - GET  /admin/v1/retrosyn/credits/events         查询积分/派单审计事件日志（支持 exclude 排除事件类型）
  * - GET  /admin/v1/retrosyn/credits/overview       最新对账汇总（管理面板首页卡片）
  * - GET  /admin/v1/retrosyn/credits/config         获取每次获取/消耗积分的可调规则
  * - PUT  /admin/v1/retrosyn/credits/config         保存积分规则（带防倒挂硬约束）
@@ -16,7 +17,9 @@
  *
  * 这是唯一可增发积分的入口；所有变更走 credit.service 事务与流水，不提供用户自助增分。
  */
+import { Op } from 'sequelize';
 import { registerGroupMetadata, registerSecureRoute } from '../../guard.js';
+import { getModel } from '../../../framework/persistence/db/index.js';
 import creditService from '../../../app/retrosyn/services/credit.service.js';
 import creditConfig from '../../../app/retrosyn/services/credit-config.service.js';
 import creditReconcileService from '../../../app/retrosyn/services/credit-reconcile.service.js';
@@ -29,8 +32,24 @@ import { badRequest } from '../../../app/retrosyn/utils/errors.js';
 
 const RETROSYN_ADMIN_CONFIG = 'retrosyn:admin:config';
 const RETROSYN_PERM_APP = 'retrosyn';
+const USER_SEARCH_LIMIT = 8;
 
-export async function hasRetrosynAdminConfig(user) {
+/** 转义 LIKE 通配符，避免用户输入的 % / _ 变成任意匹配 */
+function escapeLike(value) {
+  return String(value).replace(/[\\%_]/g, ch => `\\${ch}`);
+}
+
+/** 搜索相关性：ID 精确 > 账号/邮箱完全相等 > 账号/邮箱前缀 > 其余模糊命中 */
+function userMatchRank(user, keyword, keywordLower) {
+  const username = String(user.username || '');
+  const email = String(user.email || '');
+  if (String(user.id) === keyword) return 0;
+  if (username.toLowerCase() === keywordLower || email.toLowerCase() === keywordLower) return 1;
+  if (username.toLowerCase().startsWith(keywordLower) || email.toLowerCase().startsWith(keywordLower)) return 2;
+  return 3;
+}
+
+async function hasRetrosynAdminConfig(user) {
   const userId = Number(user?.userId);
   if (!Number.isFinite(userId) || userId <= 0) return false;
   const { permissions } = await getPermissions(userId, RETROSYN_PERM_APP);
@@ -67,6 +86,69 @@ async function registerAdminCreditRoutes(fastify) {
   });
 
   registerSecureRoute(fastify, {
+    name: 'adminRetrosynCreditUserSearch',
+    alias: '搜索已注册用户（充值选人）',
+    method: 'GET',
+    url: '/retrosyn/credits/users',
+    requireLogin: true,
+    handler: withFail(async (request, reply) => {
+      if (!(await hasRetrosynAdminConfig(request.state.user))) {
+        return reply.result.forbidden(`权限不足：需要 [${RETROSYN_ADMIN_CONFIG}] 权限`);
+      }
+      const keyword = String(request.query?.keyword ?? '')
+        .trim()
+        .slice(0, 64);
+      if (!keyword) {
+        throw badRequest('请输入用户名、邮箱或用户 ID');
+      }
+      const like = `%${escapeLike(keyword)}%`;
+      const or = [{ username: { [Op.like]: like } }, { email: { [Op.like]: like } }];
+      if (/^\d+$/.test(keyword)) or.push({ id: Number(keyword) });
+      const User = getModel('User');
+      const rows = await User.findAll({
+        where: { delete_version: 0, [Op.or]: or },
+        attributes: ['id', 'uid', 'username', 'email', 'status', 'personal_id'],
+        order: [['id', 'DESC']],
+        limit: 40,
+        raw: true
+      });
+      const keywordLower = keyword.toLowerCase();
+      const matched = rows
+        .sort(
+          (a, b) =>
+            userMatchRank(a, keyword, keywordLower) - userMatchRank(b, keyword, keywordLower) ||
+            Number(a.id) - Number(b.id)
+        )
+        .slice(0, USER_SEARCH_LIMIT);
+      const ids = matched.map(u => Number(u.id));
+      const accounts = ids.length
+        ? await getModel('retrosyn.CreditAccount').findAll({
+            where: { userId: { [Op.in]: ids } },
+            attributes: ['userId', 'balance', 'earnBalance', 'purchasedBalance'],
+            raw: true
+          })
+        : [];
+      const balanceMap = new Map(accounts.map(a => [Number(a.userId), a]));
+      const users = matched.map(u => {
+        const acc = balanceMap.get(Number(u.id));
+        return {
+          id: Number(u.id),
+          uid: u.uid || null,
+          username: u.username || '',
+          email: u.email || '',
+          status: Number(u.status),
+          personalId: u.personal_id || null,
+          balance: acc ? Number(acc.balance || 0) : 0,
+          earnBalance: acc ? Number(acc.earnBalance || 0) : 0,
+          purchasedBalance: acc ? Number(acc.purchasedBalance || 0) : 0,
+          hasAccount: Boolean(acc)
+        };
+      });
+      return reply.result.success('获取成功', { users, keyword });
+    })
+  });
+
+  registerSecureRoute(fastify, {
     name: 'adminRetrosynCreditTopup',
     alias: '用户积分充值',
     method: 'POST',
@@ -96,7 +178,7 @@ async function registerAdminCreditRoutes(fastify) {
     requireLogin: true,
     handler: withFail(async (request, reply) => {
       if (!(await hasRetrosynAdminConfig(request.state.user))) {
-        return reply.result.forbidden(`权限不足：需要 [${RETROSIN_ADMIN_CONFIG}] 权限`);
+        return reply.result.forbidden(`权限不足：需要 [${RETROSYN_ADMIN_CONFIG}] 权限`);
       }
       const history = await creditReconcileService.history(request.query?.limit || 20);
       return reply.result.success('获取成功', {
@@ -114,7 +196,7 @@ async function registerAdminCreditRoutes(fastify) {
     requireLogin: true,
     handler: withFail(async (request, reply) => {
       if (!(await hasRetrosynAdminConfig(request.state.user))) {
-        return reply.result.forbidden(`权限不足：需要 [${RETROSIN_ADMIN_CONFIG}] 权限`);
+        return reply.result.forbidden(`权限不足：需要 [${RETROSYN_ADMIN_CONFIG}] 权限`);
       }
       const result = await creditReconcileService.reconcile({ persist: true });
       return reply.result.success(result.status === 'ok' ? '守恒校验通过' : '检测到积分异常，已写入告警', result);
@@ -129,14 +211,19 @@ async function registerAdminCreditRoutes(fastify) {
     requireLogin: true,
     handler: withFail(async (request, reply) => {
       if (!(await hasRetrosynAdminConfig(request.state.user))) {
-        return reply.result.forbidden(`权限不足：需要 [${RETROSIN_ADMIN_CONFIG}] 权限`);
+        return reply.result.forbidden(`权限不足：需要 [${RETROSYN_ADMIN_CONFIG}] 权限`);
       }
       const q = request.query || {};
+      const excludeEventTypes = String(q.exclude || '')
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean);
       const events = await creditLog.listEvents({
         eventType: q.eventType || '',
         severity: q.severity || '',
         userId: q.userId || null,
         jobPublicId: q.jobPublicId || '',
+        excludeEventTypes,
         limit: q.limit || 100
       });
       return reply.result.success('获取成功', { events });
@@ -264,5 +351,7 @@ async function registerAdminCreditRoutes(fastify) {
     })
   });
 }
+
+export { hasRetrosynAdminConfig };
 
 export default registerAdminCreditRoutes;

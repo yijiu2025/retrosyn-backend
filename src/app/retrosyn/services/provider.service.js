@@ -163,6 +163,166 @@ function ledgerModel() {
   return getModel('retrosyn.ComputeLedger');
 }
 
+const _clampInt = (v, lo, hi, d) => {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return d;
+  return Math.max(lo, Math.min(hi, Math.trunc(n)));
+};
+
+/**
+ * 从节点上报的 busy / load 中整理出云端派单使用的负载快照。
+ * 旧节点不上报 busy 时返回 null（派单退化为旧行为：仅按本节点在途数与并发上限）。
+ */
+function summarizeBusy(payload = {}) {
+  const src = payload && typeof payload.busy === 'object' && payload.busy ? payload.busy : null;
+  const load = payload && typeof payload.load === 'object' && payload.load ? payload.load : {};
+  const hasLoad = ['effort', 'community_inflight', 'local_inflight'].some(k => k in load);
+  if (!src && !hasLoad) return null;
+  const num = (v, d = 0) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : d;
+  };
+  const pick = (k, d = 0) => num((src && k in src ? src[k] : undefined) ?? load[k], d);
+  const maxConcurrency = _clampInt(pick('max_concurrency', 1), 1, MAX_CONCURRENCY_CAP, 1);
+  const maxQueue = _clampInt(pick('max_queue', 0), 0, 8, 0);
+  const localPending = pick('local_pending', 0);
+  const localRunning = pick('local_running', 0);
+  const localInflight = localPending + localRunning || pick('local_inflight', 0);
+  const communityRunning = pick('community_running', 0);
+  const communityPending = pick('community_pending', 0);
+  const communityInflight = communityRunning + communityPending || pick('community_inflight', 0);
+  const effort = pick('effort', 0) || communityInflight + 0.5 * localInflight;
+  return {
+    ts: num((src && src.ts) || 0) || Date.now(),
+    busy: Boolean(src && src.busy),
+    reason: String((src && src.reason) || '').slice(0, 60),
+    community_running: communityRunning,
+    community_pending: communityPending,
+    community_inflight: communityInflight,
+    local_pending: localPending,
+    local_running: localRunning,
+    local_inflight: localInflight,
+    loading_models: pick('loading_models', 0),
+    max_concurrency: maxConcurrency,
+    max_queue: maxQueue,
+    capacity: Math.max(
+      maxConcurrency,
+      _clampInt(
+        pick('capacity', maxConcurrency + maxQueue),
+        maxConcurrency,
+        maxConcurrency + 8,
+        maxConcurrency + maxQueue
+      )
+    ),
+    util_pct: _clampInt(pick('util_pct', 0), 0, 100, 0),
+    effort: Math.round(effort * 100) / 100
+  };
+}
+
+/** 把一行 Provider 记录解析成派单视角的节点视图（模型清单 + 容量 + 本地负载） */
+function nodeLoadView(row) {
+  const js = parseJson(row.modelsJson);
+  const busy = js && typeof js.busy === 'object' && js.busy ? js.busy : null;
+  const dbCap = _clampInt(Number(row.maxConcurrency) || 1, 1, MAX_CONCURRENCY_CAP, 1);
+  const maxConcurrency = busy ? _clampInt(busy.max_concurrency ?? dbCap, 1, MAX_CONCURRENCY_CAP, dbCap) : dbCap;
+  const maxQueue = busy ? _clampInt(busy.max_queue ?? 0, 0, 8, 0) : 0;
+  const localInflight = busy
+    ? Number(busy.local_pending || 0) + Number(busy.local_running || 0) || Number(busy.local_inflight || 0)
+    : 0;
+  const keysOf = list =>
+    (Array.isArray(list) ? list : []).map(m => (typeof m === 'string' ? m : m?.key)).filter(Boolean);
+  return {
+    known: Boolean(busy),
+    busyFlag: Boolean(busy && busy.busy),
+    busyReason: String((busy && busy.reason) || ''),
+    localInflight: Math.max(0, Number(localInflight) || 0),
+    maxConcurrency,
+    maxQueue,
+    capacity: maxConcurrency + maxQueue,
+    running: keysOf(js?.running_models),
+    lazy: keysOf(js?.lazy_load_models),
+    shared:
+      Array.isArray(js?.shared_models) && js.shared_models.length
+        ? keysOf(js.shared_models)
+        : keysOf(js?.registered_models)
+  };
+}
+
+/**
+ * 汇总当前「可接单」的在线节点、各自在途任务（总计 + 按模型）与负载。
+ * 可接单 = 开启共享 + 在线 + 心跳新鲜 + 未暂停接单 + 未冷却 + 当日配额未用尽 + 有共享模型。
+ */
+async function loadFleet(selfRow) {
+  const freshAfter = new Date(Date.now() - HEARTBEAT_FRESH_S);
+  const nowMs = Date.now();
+  const today = todayStr();
+  const rows = await model().findAll({
+    where: { sharedEnabled: true, status: 'online', lastHeartbeatAt: { [Op.gte]: freshAfter } },
+    attributes: ['id', 'modelsJson', 'maxConcurrency', 'cooldownUntil', 'dailyJobLimit', 'dailyUsed', 'dailyDate'],
+    limit: 100
+  });
+  const peers = [];
+  const seen = new Set();
+  const push = r => {
+    const id = Number(r.id);
+    if (seen.has(id)) return;
+    seen.add(id);
+    peers.push({ id, ...nodeLoadView(r) });
+  };
+  for (const r of rows) {
+    const js = parseJson(r.modelsJson);
+    if (js && js.accepting_jobs === false) continue;
+    if (r.cooldownUntil && new Date(r.cooldownUntil).getTime() > nowMs) continue;
+    const used = r.dailyDate === today ? Number(r.dailyUsed) || 0 : 0;
+    const limit = Math.max(1, Number(r.dailyJobLimit) || 200);
+    if (used >= limit) continue;
+    const view = nodeLoadView(r);
+    if (!view.shared.length) continue;
+    push(r);
+  }
+  // 调用方节点（自己）必然可达且已通过鉴权与冷却/配额校验，若因瞬时快照未进列表则补入
+  const selfId = Number(selfRow.id);
+  if (!seen.has(selfId)) push(selfRow);
+  const ids = peers.map(p => p.id);
+  const activeBy = new Map();
+  const activeModelBy = new Map();
+  if (ids.length) {
+    const activeRows = await jobModel().findAll({
+      where: { providerId: { [Op.in]: ids }, status: { [Op.in]: ['dispatching', 'running'] } },
+      attributes: ['providerId', 'paramsJson']
+    });
+    for (const j of activeRows) {
+      const pid = Number(j.providerId);
+      activeBy.set(pid, (activeBy.get(pid) || 0) + 1);
+      const pj = parseJson(j.paramsJson);
+      const mk = String(pj.model || pj.params?.model || '');
+      if (!mk) continue;
+      const m = activeModelBy.get(pid) || new Map();
+      m.set(mk, (m.get(mk) || 0) + 1);
+      activeModelBy.set(pid, m);
+    }
+  }
+  for (const p of peers) {
+    p.active = activeBy.get(p.id) || 0;
+    p.activeByModel = activeModelBy.get(p.id) || new Map();
+  }
+  return { selfId, peers, self: peers.find(p => p.id === selfId) };
+}
+
+/** 该任务的候选节点组：运行中模型看 running_models，懒加载兜底看 shared/lazy（不含已满载节点） */
+function fleetForModel(peers, selfId, modelKey, isLazy) {
+  const can = p => {
+    if (p.id === selfId) return true;
+    if (modelKey) {
+      if (p.running.includes(modelKey)) return true;
+      if (!isLazy) return false;
+      return p.lazy.includes(modelKey) || p.shared.includes(modelKey);
+    }
+    return true;
+  };
+  return peers.filter(p => can(p) && (p.id === selfId || p.active < p.capacity));
+}
+
 async function authenticateNode(token) {
   const hash = hashToken(token);
   const row = await model().findOne({ where: { tokenHash: hash } });
@@ -256,7 +416,8 @@ async function register(token, payload = {}) {
     running_models: lists.running_models,
     lazy_load_models: lists.lazy_load_models,
     lazy_load_enabled: Boolean(payload.lazy_load_enabled),
-    stats: payload.stats || {}
+    stats: payload.stats || {},
+    busy: summarizeBusy(payload)
   };
   if (!existing) {
     // 匿名算力节点：只为「提供算力」而存在，不绑定任何用户，也不产生积分记录
@@ -318,6 +479,13 @@ async function heartbeat(token, payload = {}) {
       Array.isArray(payload.lazy_load_models) ||
       Array.isArray(payload.models));
   const lists = hasModelFields ? modelListsFromPayload(payload, prev) : null;
+  const busy = summarizeBusy(payload);
+  const prevBusy = prev.busy && typeof prev.busy === 'object' ? prev.busy : null;
+  let busyJson = prevBusy;
+  if (busy) {
+    const recvMs = new Date(row.lastHeartbeatAt).getTime() || Date.now();
+    busyJson = { ...busy, ts: recvMs };
+  }
   await model().update(
     {
       status: payload.paused ? 'paused' : 'online',
@@ -334,6 +502,7 @@ async function heartbeat(token, payload = {}) {
         version: payload.version || prev.version,
         accepting_jobs: Boolean(payload.accepting_jobs),
         load: payload.load || {},
+        busy: busyJson,
         stats: payload.stats || {}
       },
       statsJson: {
@@ -346,7 +515,12 @@ async function heartbeat(token, payload = {}) {
     },
     { where: { id: row.id } }
   );
-  return { ok: true, status: payload.paused ? 'paused' : 'online', accepting: Boolean(payload.accepting_jobs) };
+  return {
+    ok: true,
+    status: payload.paused ? 'paused' : 'online',
+    accepting: Boolean(payload.accepting_jobs),
+    busy: busy ? { busy: busy.busy, effort: busy.effort, capacity: busy.capacity } : null
+  };
 }
 
 function sharedModelsOf(row) {
@@ -401,8 +575,9 @@ async function recoverExpiredLeases() {
 }
 
 /**
- * 是否有其他在线且可接单的节点「正在运行」该模型。
+ * 是否有其他在线且可接单的节点「正在运行」该模型（且该节点还有余量承接）。
  * 用于懒加载模型兜底派单：只要还有节点以运行中方式提供该模型，就优先留给那个节点，不轻易让本节点现加载。
+ * 余量判断：节点上报了 busy 时按 capacity（并发 + 缓冲）判断，旧节点按 maxConcurrency 判断。
  */
 async function hasOnlineRunningModel(excludeProviderId, modelKey) {
   if (!modelKey) return false;
@@ -417,19 +592,32 @@ async function hasOnlineRunningModel(excludeProviderId, modelKey) {
     attributes: ['id', 'modelsJson', 'maxConcurrency'],
     limit: 100
   });
+  const candidates = [];
   for (const r of rows) {
     const js = parseJson(r.modelsJson);
     if (js && js.accepting_jobs === false) continue;
-    const running = Array.isArray(js?.running_models) ? js.running_models : [];
-    if (running.includes(modelKey)) return true;
+    const view = nodeLoadView(r);
+    if (!view.running.includes(modelKey)) continue;
+    candidates.push({ id: Number(r.id), capacity: view.capacity });
   }
-  return false;
+  if (!candidates.length) return false;
+  // 判断这些节点是否真的还能接单：在途任务数 < capacity
+  const activeRows = await jobModel().findAll({
+    where: { providerId: { [Op.in]: candidates.map(c => c.id) }, status: { [Op.in]: ['dispatching', 'running'] } },
+    attributes: ['providerId']
+  });
+  const activeBy = new Map();
+  for (const j of activeRows) {
+    const pid = Number(j.providerId);
+    activeBy.set(pid, (activeBy.get(pid) || 0) + 1);
+  }
+  return candidates.some(c => (activeBy.get(c.id) || 0) < Math.max(1, c.capacity));
 }
 
 async function claim(token, payload = {}) {
   const row = await authenticateNode(token);
   const retryAfter = 3 + Math.floor(Math.random() * 5);
-  const empty = reason => ({ job: null, reason, retry_after_s: retryAfter });
+  const empty = (reason, retry) => ({ job: null, reason, retry_after_s: retry || retryAfter });
   if (!row.sharedEnabled) return empty('NODE_NOT_SHARED');
   if (!row.lastHeartbeatAt || Date.now() - new Date(row.lastHeartbeatAt).getTime() > HEARTBEAT_FRESH_S) {
     return empty('NODE_STALE');
@@ -443,8 +631,12 @@ async function claim(token, payload = {}) {
   if (!shared.length) return empty('NODE_NO_MODELS');
   // 派单优先级：运行中模型（已加载就绪，可直接执行）> 支持懒加载的模型（需现加载，仅兜底）。
   // 懒加载模型平时不派，除非当前没有任何在线节点以「运行中」方式提供该模型。
+  const selfView = nodeLoadView(row);
   const runningModels = Array.isArray(statusJson.running_models) ? statusJson.running_models : [];
   const lazyModels = Array.isArray(statusJson.lazy_load_models) ? statusJson.lazy_load_models : [];
+  // 调用方 claim 时携带的 busy 快照（本地其实已不接单/繁忙）：直接让闲，避免心跳间隙领到任务后只能释放
+  const claimBusy = payload && typeof payload.busy === 'object' ? payload.busy : null;
+  if (claimBusy && claimBusy.busy) return empty('NODE_BUSY', 2 + Math.floor(Math.random() * 3));
 
   // 先回收过期租约，否则僵尸租约会一直占用节点并发槽、阻断重派；
   // 顺手兜底清理超期的社区结果（惰性过期，无需等定时任务）。
@@ -455,11 +647,24 @@ async function claim(token, payload = {}) {
   const active = await jobModel().count({
     where: { providerId: row.id, status: { [Op.in]: ['dispatching', 'running'] } }
   });
-  if (active >= Math.min(MAX_CONCURRENCY_CAP, Math.max(1, Number(row.maxConcurrency) || 1))) return empty('NODE_BUSY');
   const today = todayStr();
   const used = row.dailyDate === today ? Number(row.dailyUsed) || 0 : 0;
   const limit = Math.max(1, Number(row.dailyJobLimit) || 200);
   if (used >= limit) return empty('NODE_DAILY_LIMIT');
+
+  // 负载与公平份额：派单不只看本节点是否满载，还看「所有可接单节点的在途量」。
+  // - 节点在途（active）= 调度器实际派给它的任务数（含缓冲），本节点达到 capacity 即满载；
+  // - 派单份额 = max(1, ⌊(全局在途 + 1) / 可接单节点数⌋)：在途最少/低于平均的节点先拿，
+  //   某个节点（即使硬件更强、领得更快）已经领到超过平均份额时先让给其他节点，
+  //   避免「盯着一个设备派任务」；只有一个可接单节点时份额恒为 1，不增加延迟。
+  const fleet = await loadFleet(row);
+  const self = fleet.self || { ...selfView, id: Number(row.id) };
+  const selfCapacity = Math.max(1, Number(self.capacity) || selfView.capacity || 1);
+  if (active >= selfCapacity) return empty('NODE_BUSY');
+  const peers = fleet.peers;
+  const totalActive = peers.reduce((s, p) => s + (p.active || 0), 0);
+
+  /** 当前节点承接「需要 modelKey（可为空=任意）任务」是否超出公平份额 */
 
   const now = new Date();
   const jobs = await jobModel().findAll({
@@ -487,7 +692,7 @@ async function claim(token, payload = {}) {
   });
   // ① 运行中模型可直接执行的任务优先（按创建时间先后）
   const runningCandidates = parsed.filter(p => !p.wanted || runningModels.includes(p.wanted));
-  // ② 懒加载模型仅兜底：且没有其他在线节点以运行中方式提供该模型
+  // ② 懒加载模型仅兜底：且没有其他在线（有余量）节点以运行中方式提供该模型
   const needLazy = [];
   for (const p of parsed) {
     if (!p.wanted || runningModels.includes(p.wanted)) continue;
@@ -498,9 +703,45 @@ async function claim(token, payload = {}) {
   const ordered = runningCandidates.concat(needLazy);
   if (!ordered.length) return empty('NO_MATCHING_JOB');
 
+  // 公平份额过滤：按「该任务模型的可接单节点数」计算本轮份额；
+  // - 在途少于平均份额的节点优先领；
+  // - 已达份额的节点，只有在其他可接单节点也都不比它少（或无其他空闲节点）时才继续领，
+  //   否则让给在途更少的节点；当所有节点都到份额后自然放行，不会让任务空等。
+  const shareCache = new Map();
+  const shareGroup = (modelKey, isLazy) => {
+    const key = `${isLazy ? 'L' : 'R'}:${modelKey || '*'}`;
+    let g = shareCache.get(key);
+    if (!g) {
+      const fleetNodes = fleetForModel(peers, fleet.selfId, modelKey, isLazy);
+      const others = fleetNodes.filter(p => p.id !== fleet.selfId && p.active < p.capacity);
+      // 同模型口径：全局（同模型在途 + 1）/ 能接该任务的节点数；比对「其他节点里该模型在途最少者」
+      const modelActive = fleetNodes.reduce((s, p) => s + (p.activeByModel?.get(modelKey) || 0), 0);
+      const minOtherActive = others.length ? Math.min(...others.map(p => p.activeByModel?.get(modelKey) || 0)) : 0;
+      const selfModelActive = self.activeByModel?.get(modelKey) || 0;
+      g = { peerCount: fleetNodes.length, modelActive, minOtherActive, selfModelActive, key };
+      shareCache.set(key, g);
+    }
+    return g;
+  };
+  // 先登记全部候选任务的份额组，保证本节点本轮领取前后的「自己该模型在途」一致
+  for (const p of ordered) {
+    const isLazy = Boolean(p.wanted && !runningModels.includes(p.wanted));
+    shareGroup(p.wanted, isLazy);
+  }
+  const filtered = ordered.filter(p => {
+    const isLazy = Boolean(p.wanted && !runningModels.includes(p.wanted));
+    const g = shareGroup(p.wanted, isLazy);
+    if (g.peerCount <= 1) return true;
+    const share = Math.max(1, Math.floor((g.modelActive + 1) / g.peerCount));
+    if (g.selfModelActive < share) return true;
+    // 其他可接单节点里还有该模型在途更少（更闲）的 → 本节点让出，让任务去更闲的节点
+    return g.minOtherActive >= share;
+  });
+  if (!filtered.length) return empty('NODE_BUSY', 2 + Math.floor(Math.random() * 3));
+
   // 原子占位：条件 UPDATE 由 MySQL 行锁保证只有一个节点能把 queued 改成 dispatching。
   // 抢不到的节点 affected=0，继续试下一个候选任务，绝不出现两个节点领到同一任务。
-  for (const { job: candidate } of ordered) {
+  for (const { job: candidate } of filtered) {
     const leaseId = newPublicId('lease');
     const leaseExpiresAt = new Date(Date.now() + LEASE_MS);
     const [affected] = await jobModel().update(
@@ -540,7 +781,13 @@ async function claim(token, payload = {}) {
       jobPublicId: candidate.publicId,
       providerId: row.id,
       userId: candidate.userId,
-      detail: { attempt: claimedAttempts, kind: candidate.kind, leaseId }
+      detail: {
+        attempt: claimedAttempts,
+        kind: candidate.kind,
+        leaseId,
+        // 调度上下文：便于事后核对是否均衡（节点在途 / 可接单节点数 / 全局在途）
+        fleet: { selfActive: active + 1, peers: peers.length, totalActive: totalActive + 1, capacity: selfCapacity }
+      }
     });
     return {
       job: {
@@ -552,7 +799,9 @@ async function claim(token, payload = {}) {
         task_fingerprint: taskFingerprint(row, { ...(candidate.toJSON ? candidate.toJSON() : candidate), leaseId }),
         max_attempts: MAX_ATTEMPTS,
         attempt: Math.max(1, claimedAttempts - 1)
-      }
+      },
+      // 附带回执：本地端可据此感知云端全局繁忙程度（仅信息展示，不参与本地接单判断）
+      fleet: { peers: peers.length, total_active: totalActive + 1, self_active: active + 1, capacity: selfCapacity }
     };
   }
   return empty('NO_MATCHING_JOB');
@@ -813,7 +1062,7 @@ async function isContributor(userId, options = {}) {
   return false;
 }
 
-export { isRetriableFailure, MAX_ATTEMPTS, RETRY_DELAY_MS, MAX_CONCURRENCY_CAP, hasOnlineRunningModel };
+export { isRetriableFailure, MAX_ATTEMPTS, RETRY_DELAY_MS, MAX_CONCURRENCY_CAP, hasOnlineRunningModel, summarizeBusy };
 
 const providerService = {
   hashToken,

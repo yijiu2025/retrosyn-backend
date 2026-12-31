@@ -217,6 +217,11 @@ async function overview() {
       lastHeartbeatAt: p.lastHeartbeatAt,
       trustLevel: p.trustLevel,
       stats: parseJson(p.statsJson, {}),
+      // 节点繁忙度/本地负载（由模型后端心跳上报；旧节点为 null）
+      load: (() => {
+        const js = parseJson(p.modelsJson, {});
+        return js && typeof js.busy === 'object' && js.busy ? js.busy : null;
+      })(),
       dailyJobLimit: p.dailyJobLimit,
       dailyUsed: p.dailyUsed,
       dailyDate: p.dailyDate,

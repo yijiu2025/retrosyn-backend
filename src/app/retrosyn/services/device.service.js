@@ -16,10 +16,12 @@
  * - 直接使用（direct_enabled）需用户主动开启，且目标 URL 由用户登记并绑定到该设备。
  */
 import crypto from 'node:crypto';
+import { Op } from 'sequelize';
 import { getModel } from '../../../framework/persistence/db/index.js';
 import { badRequest, forbidden, notFound } from '../utils/errors.js';
 import { assertDirectDeviceUrl } from '../utils/url-guard.js';
 import { newPublicId } from '../utils/public-id.js';
+import deviceIdentityService from './device-identity.service.js';
 import providerService from './provider.service.js';
 import { requestInfer } from './inference-client.js';
 
@@ -205,11 +207,12 @@ async function deleteDevice(userId, publicId) {
  * 本地模型节点凭已登录云端会话自动登记本机设备到当前账号名下。
  *
  * 同一个账号在两边都登录了，归属直接由登录会话确定，不需要任何绑定码或认领。
- * 以永久设备码为幂等键：同一台设备重复登录只刷新归属与名称，不会重复建记录；
- * 同时每次登记都会轮换并返回一枚新节点令牌——本地模型服务在登出/关闭共享时
- * 已被清空本地令牌，若这里不返回令牌，它只能回退去 POST /provider-nodes 再新建
- * 一条同名 Provider 记录，导致同一台机器在管理后台出现两条节点。
- * 绝不采信客户端自报的 userId，也绝不把匿名节点改写成归属设备。
+ * 以永久设备码为设备唯一身份：
+ * - 同一设备码已有**托管行**：复用原记录（publicId 永不变）并轮换令牌；
+ * - 同一设备码已有**匿名行**（未登录时共享产生）：把该匿名行原地升级为托管行，
+ *   publicId 保持不变，贡献从此计入当前账号；升级同时清理同设备码其余匿名重复行；
+ * - 都没有：首次为该设备分配 publicId 并创建托管行。
+ * 绝不采信客户端自报的 userId；已有托管行属于其他账号时拒绝。
  */
 async function registerLocalDevice(userId, payload = {}) {
   const deviceCode = DEVICE_CODE_RE.test(
@@ -223,7 +226,8 @@ async function registerLocalDevice(userId, payload = {}) {
   const name = cleanText(payload.name || '我的模型设备', 100) || '我的模型设备';
   const baseUrl = payload.baseUrl ? assertDirectDeviceUrl(cleanText(payload.baseUrl, 300)) : '';
 
-  let row = await providerModel().findOne({ where: { deviceCode, anonymous: false } });
+  const identity = await deviceIdentityService.lookup(deviceCode);
+  let row = identity.owned;
   if (row) {
     // 设备码已登记在别的账号名下：绝不允许跨账号夺走
     if (Number(row.ownerUserId) !== Number(userId)) {
@@ -239,7 +243,26 @@ async function registerLocalDevice(userId, payload = {}) {
     row.status = 'offline';
     row.rev = (Number(row.rev) || 0) + 1;
     await row.save();
-    return { ok: true, created: false, device: deviceView(row), nodeToken: plain };
+    await pruneDuplicateAnonymous(deviceCode);
+    return { ok: true, created: false, upgraded: false, device: deviceView(row), nodeToken: plain };
+  }
+
+  // 同一设备码的匿名行（未登录共享时产生）：原地升级为托管行，publicId 保持不变
+  if (identity.anonymous) {
+    const plain = 'nsk_' + newPublicId('node').replace(/_/g, '');
+    row = identity.anonymous;
+    row.ownerUserId = userId;
+    row.anonymous = false;
+    row.name = name;
+    if (baseUrl) row.baseUrl = baseUrl;
+    row.tokenHash = providerService.hashToken(plain);
+    row.tokenCreatedAt = new Date();
+    row.cooldownUntil = null;
+    row.status = 'offline';
+    row.rev = (Number(row.rev) || 0) + 1;
+    await row.save();
+    await pruneDuplicateAnonymous(deviceCode, row.id);
+    return { ok: true, created: false, upgraded: true, device: deviceView(row), nodeToken: plain };
   }
 
   const plain = 'nsk_' + newPublicId('node').replace(/_/g, '');
@@ -268,7 +291,19 @@ async function registerLocalDevice(userId, payload = {}) {
     directEnabled: false,
     rev: 1
   });
-  return { ok: true, created: true, device: deviceView(row), nodeToken: plain };
+  return { ok: true, created: true, upgraded: false, device: deviceView(row), nodeToken: plain };
+}
+
+/** 清理同一设备码下除保留行以外的历史匿名重复行（软删，不再被匿名令牌复用或计入看板） */
+async function pruneDuplicateAnonymous(deviceCode, keepId) {
+  try {
+    const dupes = await providerModel().findAll({
+      where: { deviceCode, anonymous: true, ...(keepId ? { id: { [Op.ne]: keepId } } : {}) }
+    });
+    for (const row of dupes) await row.destroy();
+  } catch {
+    // 清理失败不影响登记结果
+  }
 }
 
 /**

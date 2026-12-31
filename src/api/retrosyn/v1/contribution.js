@@ -6,10 +6,12 @@
  * - 云端与模型节点通信所需的密钥由用户主动登录获取，不保存静态服务端令牌
  */
 import { registerGroupMetadata, registerSecureRoute } from '../../guard.js';
+import { Op } from 'sequelize';
 import providerService from '../../../app/retrosyn/services/provider.service.js';
+import deviceIdentityService from '../../../app/retrosyn/services/device-identity.service.js';
 import entitlement from '../../../app/retrosyn/services/entitlement.service.js';
 import { getModel } from '../../../framework/persistence/db/index.js';
-import { notFound } from '../../../app/retrosyn/utils/errors.js';
+import { forbidden, notFound } from '../../../app/retrosyn/utils/errors.js';
 import { newPublicId } from '../../../app/retrosyn/utils/public-id.js';
 import { withFail } from '../../../app/retrosyn/utils/respond.js';
 import { RETROSYN_PERMISSIONS as P } from '../../../app/retrosyn/permission/index.js';
@@ -22,6 +24,18 @@ function ownNode(userId, publicId) {
   return providerModel().findOne({
     where: { ownerUserId: userId, anonymous: false, publicId: String(publicId || '') }
   });
+}
+
+/** 同一设备码只剩唯一行：清理其余历史匿名重复行（软删） */
+async function dropDuplicateAnonymous(deviceCode, keepId) {
+  try {
+    const dupes = await providerModel().findAll({
+      where: { deviceCode, anonymous: true, ...(keepId ? { id: { [Op.ne]: keepId } } : {}) }
+    });
+    for (const row of dupes) await row.destroy();
+  } catch {
+    // 清理失败不影响签发
+  }
 }
 
 async function registerContributionRoutes(fastify) {
@@ -66,9 +80,54 @@ async function registerContributionRoutes(fastify) {
       const name = String(request.body?.name || '我的算力节点').slice(0, 100);
       const plain = 'nsk_' + newPublicId('node').replace(/_/g, '');
       const dailyJobLimit = Math.max(1, Math.min(10000, Number(request.body?.dailyJobLimit) || 200));
+      // 设备身份固定：同一设备码只保留唯一节点身份（publicId 永不变），
+      // 未登录共享产生的匿名行在登录后原地升级为托管行，不再另建第二条。
+      const deviceCode = providerService.normalizeDeviceCode(
+        request.headers?.['x-retrosyn-device-code'] || request.body?.device_code || request.body?.deviceCode
+      );
+      if (deviceCode) {
+        const identity = await deviceIdentityService.lookup(deviceCode);
+        let row = identity.owned;
+        if (row) {
+          if (Number(row.ownerUserId) !== Number(user.userId)) {
+            throw forbidden('该设备已属于其他账号，请确认本机登录的云端账号');
+          }
+          row.name = name;
+          row.tokenHash = providerService.hashToken(plain);
+          row.tokenCreatedAt = new Date();
+          row.cooldownUntil = null;
+          row.status = 'offline';
+          row.rev = (Number(row.rev) || 0) + 1;
+          await row.save();
+          await dropDuplicateAnonymous(deviceCode, row.id);
+          return reply.result.success('创建成功', {
+            ...providerService.publicView(row),
+            nodeToken: plain
+          });
+        }
+        if (identity.anonymous) {
+          row = identity.anonymous;
+          row.ownerUserId = user.userId;
+          row.anonymous = false;
+          row.name = name;
+          row.tokenHash = providerService.hashToken(plain);
+          row.tokenCreatedAt = new Date();
+          row.cooldownUntil = null;
+          row.status = 'offline';
+          row.rev = (Number(row.rev) || 0) + 1;
+          await row.save();
+          await dropDuplicateAnonymous(deviceCode, row.id);
+          return reply.result.success('创建成功', {
+            ...providerService.publicView(row),
+            nodeToken: plain
+          });
+        }
+      }
       const row = await providerModel().create({
         publicId: newPublicId('prv'),
         ownerUserId: user.userId,
+        anonymous: false,
+        deviceCode: deviceCode || null,
         name,
         tokenHash: providerService.hashToken(plain),
         mode: 'pull',

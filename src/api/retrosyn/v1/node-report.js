@@ -22,6 +22,7 @@ import { getModel } from '../../../framework/persistence/db/index.js';
 import { badRequest, tooManyRequests } from '../../../app/retrosyn/utils/errors.js';
 import { newPublicId } from '../../../app/retrosyn/utils/public-id.js';
 import { withFail } from '../../../app/retrosyn/utils/respond.js';
+import deviceIdentityService from '../../../app/retrosyn/services/device-identity.service.js';
 import { RETROSYN_PERMISSIONS as P } from '../../../app/retrosyn/permission/index.js';
 
 const MAX_BYTES = 24 * 1024;
@@ -158,20 +159,23 @@ async function registerNodeReportRoutes(fastify) {
       const plain = 'nsk_anon_' + newPublicId('anon').replace(/_/g, '');
       const hash = crypto.createHash('sha256').update(plain).digest('hex');
       const nodeName = String(clean(body.node_name || '匿名算力节点', 100) || '匿名算力节点');
-      // 同一设备重复申请匿名令牌时复用原匿名 Provider 行并轮换令牌，
-      // 避免每次重启/换令牌都在「注册节点」里多出一条匿名重复行。
-      const existing = deviceCode ? await provider.findOne({ where: { deviceCode, anonymous: true } }) : null;
-      let row;
-      if (existing) {
-        existing.name = nodeName;
-        existing.tokenHash = hash;
-        existing.tokenCreatedAt = new Date();
-        existing.cooldownUntil = null;
-        existing.status = 'offline';
-        existing.sharedEnabled = true;
-        existing.rev = (Number(existing.rev) || 0) + 1;
-        await existing.save();
-        row = existing;
+      // 设备身份固定：同一设备码只保留唯一节点身份（publicId 永不变）。
+      // - 已有托管行（已登录登记过）：直接复用该行并轮换令牌，不再另建匿名行；
+      // - 已有匿名行：复用原匿名行并轮换令牌；
+      // - 都没有：首次为该设备分配 publicId 并创建匿名行。
+      const identity = deviceCode
+        ? await deviceIdentityService.lookup(deviceCode)
+        : { deviceCode: '', owned: null, anonymous: null, rows: [] };
+      let row = identity.owned || identity.anonymous;
+      if (row) {
+        row.name = nodeName;
+        row.tokenHash = hash;
+        row.tokenCreatedAt = new Date();
+        row.cooldownUntil = null;
+        row.status = 'offline';
+        row.sharedEnabled = true;
+        row.rev = (Number(row.rev) || 0) + 1;
+        await row.save();
       } else {
         row = await provider.create({
           publicId: newPublicId('prv'),
@@ -201,7 +205,7 @@ async function registerNodeReportRoutes(fastify) {
         nodeToken: plain,
         public_id: row.publicId,
         device_code: deviceCode || undefined,
-        anonymous: true,
+        anonymous: Boolean(row.anonymous),
         credited: false
       });
     })

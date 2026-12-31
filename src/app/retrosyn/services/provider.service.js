@@ -21,6 +21,7 @@ import { badRequest, forbidden, notFound } from '../utils/errors.js';
 import { newPublicId } from '../utils/public-id.js';
 import creditLog from './credit-log.service.js';
 import creditService from './credit.service.js';
+import deviceIdentityService from './device-identity.service.js';
 import resultService from './result.service.js';
 
 const log = createLogger('app.retrosyn.provider');
@@ -420,6 +421,32 @@ async function register(token, payload = {}) {
     busy: summarizeBusy(payload)
   };
   if (!existing) {
+    // 设备身份固定：同一设备码只保留唯一节点身份（publicId 永不变）。
+    // 令牌不在库中（令牌轮换/首次接入）但设备码已对应某条行时，复用该行并更新令牌哈希，
+    // 不再为同一台设备另建一条随机 prv_ 行。
+    const deviceCode = deviceCodeOf(payload.device_code) || deviceCodeOf(payload.deviceCode);
+    if (deviceCode) {
+      const identity = await deviceIdentityService.lookup(deviceCode);
+      const target = identity.owned || identity.anonymous;
+      if (target) {
+        await model().update(
+          {
+            tokenHash: hash,
+            tokenCreatedAt: now,
+            deviceCode,
+            name: String(payload.node_name || target.name || '').slice(0, 100),
+            protocolVersion: String(payload.protocol_version || target.protocolVersion || '1').slice(0, 16),
+            modelsJson: stats,
+            lastHeartbeatAt: now,
+            status: 'online',
+            rev: (Number(target.rev) || 0) + 1
+          },
+          { where: { id: target.id } }
+        );
+        await target.reload();
+        return { ok: true, anonymous: Boolean(target.anonymous), credited: false, provider: publicView(target) };
+      }
+    }
     // 匿名算力节点：只为「提供算力」而存在，不绑定任何用户，也不产生积分记录
     const row = await model().create({
       publicId: newPublicId('prv'),
@@ -1066,6 +1093,7 @@ export { isRetriableFailure, MAX_ATTEMPTS, RETRY_DELAY_MS, MAX_CONCURRENCY_CAP, 
 
 const providerService = {
   hashToken,
+  normalizeDeviceCode: deviceCodeOf,
   authenticateNode,
   publicView,
   hasOnlineRunningModel,

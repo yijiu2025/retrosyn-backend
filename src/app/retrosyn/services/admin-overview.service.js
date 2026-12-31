@@ -79,6 +79,8 @@ async function overview() {
         'id',
         'publicId',
         'ownerUserId',
+        'anonymous',
+        'deviceCode',
         'name',
         'mode',
         'status',
@@ -196,16 +198,18 @@ async function overview() {
   const providers = providerRows.map(row => {
     const p = plain(row);
     const heartbeatMs = p.lastHeartbeatAt ? new Date(p.lastHeartbeatAt).getTime() : 0;
+    const online = Boolean(p.lastHeartbeatAt) && now - heartbeatMs <= HEARTBEAT_FRESH_MS;
     return {
       id: Number(p.id),
       publicId: p.publicId,
       ownerUserId: p.ownerUserId == null ? null : Number(p.ownerUserId),
       ownerUsername: p.ownerUserId == null ? null : userNames.get(Number(p.ownerUserId)) || null,
       anonymous: Boolean(p.anonymous),
+      deviceCode: p.deviceCode || null,
       name: p.name,
       mode: p.mode,
       status: p.status,
-      online: Boolean(p.lastHeartbeatAt) && now - heartbeatMs <= HEARTBEAT_FRESH_MS,
+      online,
       sharedEnabled: Boolean(p.sharedEnabled),
       idleOnly: Boolean(p.idleOnly),
       models: reportedModelKeys(p.modelsJson),
@@ -230,6 +234,10 @@ async function overview() {
       updatedAt: p.updatedAt
     };
   });
+  // 管理看板只展示在线设备（90 秒心跳窗口）；离线设备不占列表，
+  // 用户自己的设备（含离线）由用户端「我的模型设备」按账号展示。
+  // 另：同一设备码历史上可能残留匿名重复行，仅保留在线行即可确保界面干净。
+  const onlineProviders = providers.filter(p => p.online);
 
   const jobs = jobRows.map(row => {
     const j = plain(row);
@@ -258,7 +266,7 @@ async function overview() {
   for (const row of jobStatusRows) statusCounts[row.status] = Number(row.cnt) || 0;
 
   const reportedModels = new Set();
-  for (const p of providers) {
+  for (const p of onlineProviders) {
     for (const name of p.models) reportedModels.add(String(name));
   }
 
@@ -292,9 +300,12 @@ async function overview() {
       users: userRows.length,
       usersActive,
       usersRecent7d,
-      providersTotal: providers.length,
-      providersOnline: providers.filter(p => p.online).length,
-      providersAnonymous: providers.filter(p => p.anonymous).length,
+      // providersTotal = 当前可见（在线）设备数：管理看板只展示在线设备；
+      // 离线设备不进入列表，但会在 providersOffline 中给出数量便于观察。
+      providersTotal: onlineProviders.length,
+      providersOnline: onlineProviders.length,
+      providersOffline: providers.length - onlineProviders.length,
+      providersAnonymous: onlineProviders.filter(p => p.anonymous).length,
       modelsReported: reportedModels.size,
       jobsQueued: statusCounts.queued || 0,
       jobsRunning: statusCounts.running || 0,
@@ -303,7 +314,7 @@ async function overview() {
       ledgerRequests: Number(ledgerTotalRows[0]?.requests) || 0,
       ledgerCredits: Number(ledgerTotalRows[0]?.credits) || 0
     },
-    providers,
+    providers: onlineProviders,
     jobs,
     models: [...modelStats.values()],
     recentLedger: recentLedgerRows.map(l => ({

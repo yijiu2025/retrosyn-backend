@@ -423,9 +423,24 @@ async function applyGuardLogic(opts = {}, request, reply) {
  * @param {string|null|undefined} credentialAppId 凭据里的登录应用
  * @returns {boolean} 是否不一致
  */
+/**
+ * 允许的「登录客户端 → API 所属应用」跨应用放行表
+ *
+ * 模型服务后台（`model-retrosyn`）是本机模型服务的云端登录客户端，本身没有
+ * `/api/model-retrosyn/*` 路由；它调用的是 RetroSyn 业务接口
+ * （`/api/retrosyn/v1/me`、`/credits`、`/provider-nodes` …），权限命名空间也复用
+ * `retrosyn`。若只按字符串相等判归属，模型后台所有业务请求都会被 401
+ * `SESSION_APP_MISMATCH` 拦掉。这里只放行这一对显式声明的别名关系，
+ * 其它应用之间的会话串用仍然一律拒绝。
+ */
+const ALLOWED_APP_SCOPE_BRIDGES = new Map([['model-retrosyn', new Set(['retrosyn'])]]);
+
 function isSessionAppMismatch(requestAppId, credentialAppId) {
   if (!requestAppId || !credentialAppId) return false;
-  return String(requestAppId) !== String(credentialAppId);
+  const requestApp = String(requestAppId);
+  const credentialApp = String(credentialAppId);
+  if (requestApp === credentialApp) return false;
+  return !ALLOWED_APP_SCOPE_BRIDGES.get(credentialApp)?.has(requestApp);
 }
 
 function createGuard(systemKey, groupKey, apiKey = null) {

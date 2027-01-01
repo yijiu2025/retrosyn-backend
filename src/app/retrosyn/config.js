@@ -49,10 +49,14 @@ const retrosynConfig = {
     injectBase: true
   },
   /**
-   * 启动期注册事件订阅：新用户注册赠送积分（默认关闭，后台「积分规则配置 → 注册赠送」开启后生效）。
+   * 启动期应用初始化（10-apps loader 调用，早于 startScheduler）：
+   * 1. 补齐本应用定时任务默认配置到 data/scheduler_config.json（只补缺失键）；
+   * 2. 注册事件订阅：新用户注册赠送积分（默认关闭，后台「积分规则配置 → 注册赠送」开启后生效）。
    * 用动态 import 让 config.js 保持纯元数据（loader 读它时只拿配置），DB 与模型就绪后再加载服务。
    */
-  init: async function registerRetrosynSignupGift() {
+  init: async function initRetrosynApp() {
+    const { ensureRetrosynSchedulerDefaults } = await import('./services/scheduler-defaults.service.js');
+    ensureRetrosynSchedulerDefaults();
     const { registerSignupGiftHandler } = await import('./services/signup-gift.service.js');
     registerSignupGiftHandler();
   }

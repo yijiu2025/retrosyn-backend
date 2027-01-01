@@ -99,20 +99,9 @@ async function createApp() {
   // web.enabled=false 的应用不注册路由，可自行用 nginx/CDN 单独部署前端。
   registerWebApps(app);
 
-  // 启动定时任务调度器：框架只提供调度与发现机制，业务任务默认配置由入口注入，
-  // 具体实现在 src/app/<app>/scheduler/，data/scheduler_config.json 可覆盖频率或关闭。
+  // 启动定时任务调度器（session_tokens 清理等，频率从 data/scheduler_config.json 读）
   // scheduler 内部注册 onClose 钩子清理定时器，不阻塞启动
-  await startScheduler(app, {
-    defaultTasks: {
-      // RetroSyn 积分守恒巡检：每小时校验总获取/总消耗/总充值/总余额，异常立即告警
-      'retrosyn-credit-reconcile': { enabled: true, intervalHours: 1 },
-      // RetroSyn 节点异常上报每日清理：物理删除过期上报（同时释放 device_code+错误指纹去重键）
-      'retrosyn-node-report-cleanup': { enabled: true, intervalHours: 24, retentionDays: 30, batchSize: 2000 },
-      // RetroSyn 社区作业结果过期清理：兜底清空超过保留时长仍未读取的共享算力结果
-      // （读路径与节点领取路径另有惰性过期，保证「及时过期」；本任务只做长期残留兜底）
-      'community-result-expire': { enabled: true, intervalHours: 1, batchSize: 500 }
-    }
-  });
+  await startScheduler(app);
 
   // 启动跨实例守卫配置同步。
   // 守卫配置是**模块级单例**，运行期修改只影响处理该请求的实例 ——

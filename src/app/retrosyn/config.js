@@ -47,6 +47,14 @@ const retrosynConfig = {
     dir: 'retrosyn',
     spa: true,
     injectBase: true
+  },
+  /**
+   * 启动期注册事件订阅：新用户注册赠送积分（默认关闭，后台「积分规则配置 → 注册赠送」开启后生效）。
+   * 用动态 import 让 config.js 保持纯元数据（loader 读它时只拿配置），DB 与模型就绪后再加载服务。
+   */
+  init: async function registerRetrosynSignupGift() {
+    const { registerSignupGiftHandler } = await import('./services/signup-gift.service.js');
+    registerSignupGiftHandler();
   }
 };
 

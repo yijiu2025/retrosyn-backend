@@ -39,7 +39,31 @@ const SPEC = [
   { key: 'search_forward_surcharge', label: '前向过滤加收', group: '消耗', min: 0, max: 1000, step: 1, unit: '分', description: '启用前向过滤时的附加积分', defaultValue: 3 },
 
   { key: 'max_earn_spend_ratio', label: '总产出/总消耗告警阈值', group: '风控', min: 0, max: 1, step: 0.05, unit: '比值', description: '算力总获取与任务总消耗比值超过该值即判为异常并告警（购买积分不参与）', defaultValue: envNum('RETROSIN_CREDIT_MAX_EARN_SPEND_RATIO', 1) },
-  { key: 'max_topup_single', label: '单次充值上限', group: '风控', min: 1, max: 1000000, step: 100, unit: '分', description: '管理员单次充值允许的最大积分', defaultValue: 100000 }
+  { key: 'max_topup_single', label: '单次充值上限', group: '风控', min: 1, max: 1000000, step: 100, unit: '分', description: '管理员单次充值允许的最大积分', defaultValue: 100000 },
+
+  // 新用户注册赠送：默认关闭（0），后期在管理后台把开关设为 1 即可开启；赠送计入购买池（topup），带幂等键 signup-gift:<userId> 不会重复到账
+  {
+    key: 'signup_gift_enabled',
+    label: '启用新用户注册赠送',
+    group: '注册赠送',
+    min: 0,
+    max: 1,
+    step: 1,
+    unit: '开关',
+    description: '0 = 关闭（默认，新注册用户不赠送）；1 = 开启，新注册用户自动到账「新用户注册赠送积分」',
+    defaultValue: envNum('RETROSIN_SIGNUP_GIFT_ENABLED', 0)
+  },
+  {
+    key: 'signup_gift_amount',
+    label: '新用户注册赠送积分',
+    group: '注册赠送',
+    min: 0,
+    max: 10000,
+    step: 1,
+    unit: '分',
+    description: '开启注册赠送后，每个新注册用户一次性到账的积分（计入购买池）；0 = 不赠送',
+    defaultValue: envNum('RETROSIN_SIGNUP_GIFT_AMOUNT', 0)
+  }
 ];
 
 const SPEC_MAP = new Map(SPEC.map(item => [item.key, item]));

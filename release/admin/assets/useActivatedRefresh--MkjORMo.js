@@ -1,1 +1,0 @@
-import{c as u}from"./main-B_0m4AMM.js";import{a as l,aC as f,aB as r,w as i}from"./icons-rA-QKJ_r.js";function n(o){const t=u();let a="",e=!1;l(()=>{a=t.fullPath,e=!0}),f(()=>{e=!0,t.fullPath!==a&&(a=t.fullPath,o())}),r(()=>{e=!1}),i(()=>t.fullPath,s=>{e&&(a=s)},{flush:"post"})}export{n as u};

@@ -465,6 +465,111 @@ async function topup({ userId, amount, operatorUserId, note = '' }) {
 }
 
 /**
+ * 全员一次性批量赠送积分：按批次幂等（重试/重复提交不会重复到账），
+ * 逐用户以 `topup` 计入购买池并写账本与审计事件；单用户失败不阻断其他用户。
+ * @param {object} opts
+ * @param {number} opts.amount 每人赠送积分
+ * @param {number} opts.operatorUserId 操作者管理员 user_id（必填，审计与对账要求）
+ * @param {string} [opts.batchId] 批次唯一码（缺省按时间生成；同一 batchId 重放会跳过已发放用户）
+ * @param {string} [opts.note] 备注（写入账本与审计）
+ * @param {number[]} [opts.userIds] 指定用户；缺省为全部状态正常用户
+ * @param {number} [opts.chunkSize] 每批并发数（默认 8，避免大用户量下数据库过载）
+ */
+async function grantAll({
+  amount,
+  operatorUserId,
+  batchId = '',
+  note = '',
+  userIds = [],
+  chunkSize = 8
+}) {
+  const cfg = await creditConfig.values();
+  const value = round2(amount);
+  if (!Number.isFinite(value) || value <= 0 || value > cfg.max_topup_single) {
+    throw createRetrosynError('RETROSIN_CREDIT_AMOUNT_INVALID', `赠送积分须在 (0, ${cfg.max_topup_single}] 范围内`, 400);
+  }
+  const opId = Number(operatorUserId);
+  if (!Number.isInteger(opId) || opId <= 0) {
+    throw createRetrosynError('RETROSIN_CREDIT_OPERATOR_INVALID', '缺少有效的操作者管理员', 400);
+  }
+  const cleanBatch = String(batchId || '').trim().slice(0, 48) || `grant-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  let ids = Array.isArray(userIds) ? userIds.map(Number).filter(id => Number.isInteger(id) && id > 0) : [];
+  ids = [...new Set(ids)];
+  if (ids.length === 0) {
+    // 与公告/通知中心「全员」口径一致：仅 status=1 的正常用户
+    const User = getModel('User');
+    const rows = await User.findAll({ where: { status: 1 }, attributes: ['id'], raw: true });
+    ids = rows.map(r => Number(r.id)).filter(id => Number.isInteger(id) && id > 0);
+  }
+
+  const res = {
+    batchId: cleanBatch,
+    amount: value,
+    totalUsers: ids.length,
+    granted: 0,
+    skipped: 0,
+    failed: 0,
+    failedUserIds: [],
+    /** 本次真正到账的用户（跳过已发放者），供调用方补发站内消息 */
+    grantedUserIds: []
+  };
+
+  const size = Math.min(32, Math.max(1, Number(chunkSize) || 8));
+  for (let i = 0; i < ids.length; i += size) {
+    const chunk = ids.slice(i, i + size);
+    const results = await Promise.all(
+      chunk.map(async uid => {
+        try {
+          const out = await applyDelta({
+            userId: uid,
+            delta: value,
+            kind: 'topup',
+            operatorUserId: opId,
+            idempotencyKey: `grant:${cleanBatch}:${uid}`,
+            note: `全员赠送：${note || '一次性赠送'}（批次 ${cleanBatch}）`
+          });
+          return { uid, duplicated: Boolean(out.duplicated) };
+        } catch (err) {
+          return { uid, error: String(err?.message || err).slice(0, 200) };
+        }
+      })
+    );
+    for (const r of results) {
+      if (r.error) {
+        res.failed += 1;
+        res.failedUserIds.push(r.uid);
+      } else if (r.duplicated) {
+        res.skipped += 1;
+      } else {
+        res.granted += 1;
+        res.grantedUserIds.push(r.uid);
+      }
+    }
+  }
+
+  await creditLog.writeEvent({
+    eventType: 'credit.grant_batch',
+    severity: res.failed > 0 ? 'warn' : 'info',
+    userId: opId,
+    amount: round2(value * res.granted),
+    detail: {
+      batchId: cleanBatch,
+      amount: value,
+      totalUsers: res.totalUsers,
+      granted: res.granted,
+      skipped: res.skipped,
+      failed: res.failed,
+      failedUserIds: res.failedUserIds.slice(0, 50),
+      operatorUserId: opId,
+      note
+    }
+  });
+
+  return res;
+}
+
+/**
  * 算力有效结算：只给最终 done 且结果合法、指纹匹配、非自用的任务计分
  * 返回值即本次实际入账积分（可能为 0）
  */
@@ -539,6 +644,7 @@ export default {
   spendForJob,
   refundForJob,
   topup,
+  grantAll,
   earnFromCompute,
   ensurePoolConsistency,
   quickCheck,

@@ -4,6 +4,7 @@
  * - GET  /admin/v1/retrosyn/credits?userId=        查看指定用户积分余额与流水
  * - GET  /admin/v1/retrosyn/credits/users          按用户名/邮箱/ID 搜索已注册用户（含积分余额）
  * - POST /admin/v1/retrosyn/credits/topup          为指定用户充值积分（带操作者审计）
+ * - POST /admin/v1/retrosyn/credits/grant-all      全员一次性赠送积分（按批次幂等）+ 发布到账公告
  * - GET  /admin/v1/retrosyn/credits/reconcile      总获取/总消耗/总充值/总余额守恒对账历史
  * - POST /admin/v1/retrosyn/credits/reconcile/run  立即执行一次全量守恒巡检
  * - GET  /admin/v1/retrosyn/credits/events         查询积分/派单审计事件日志（支持 exclude 排除事件类型）
@@ -25,6 +26,8 @@ import creditConfig from '../../../app/retrosyn/services/credit-config.service.j
 import creditReconcileService from '../../../app/retrosyn/services/credit-reconcile.service.js';
 import creditLog from '../../../app/retrosyn/services/credit-log.service.js';
 import announcementService from '../../../app/retrosyn/services/announcement.service.js';
+import messageDao from '../../../app/retrosyn/dao/message.dao.js';
+import { newPublicId } from '../../../app/retrosyn/utils/public-id.js';
 import { withFail } from '../../../app/admin/utils/respond.js';
 import { getPermissions } from '../../../framework/security/auth/permission/perm-cache.js';
 import { isWildcardMatch } from '../../../framework/security/auth/permission/wildcard-match.js';
@@ -167,6 +170,74 @@ async function registerAdminCreditRoutes(fastify) {
         note: request.body?.note || ''
       });
       return reply.result.success('充值成功', res);
+    })
+  });
+
+  registerSecureRoute(fastify, {
+    name: 'adminRetrosynCreditGrantAll',
+    alias: '全员一次性赠送积分',
+    method: 'POST',
+    url: '/retrosyn/credits/grant-all',
+    requireLogin: true,
+    handler: withFail(async (request, reply) => {
+      if (!(await hasRetrosynAdminConfig(request.state.user))) {
+        return reply.result.forbidden(`权限不足：需要 [${RETROSYN_ADMIN_CONFIG}] 权限`);
+      }
+      const operatorUserId = Number(request.state.user.userId);
+      const body = request.body || {};
+      const amount = Number(body.amount);
+      if (!Number.isFinite(amount) || amount <= 0) throw badRequest('赠送积分须为大于 0 的数字');
+      const batchId = String(body.batchId || '').trim().slice(0, 48);
+      const note = String(body.note || '').trim().slice(0, 120);
+      const notify = body.notify !== false;
+      const res = await creditService.grantAll({ amount, operatorUserId, batchId, note });
+      const summary = `已为 ${res.granted} 名用户赠送 ${res.amount} 积分${res.skipped ? `，跳过已发放 ${res.skipped} 人` : ''}${res.failed ? `，失败 ${res.failed} 人` : ''}（批次 ${res.batchId}）`;
+      const noticeTitle = String(body.noticeTitle || '积分到账通知').slice(0, 120);
+      const noticeContent = String(
+        body.noticeContent ||
+          `已向您的账号一次性赠送 ${res.amount} 积分（计为充值/购买池，可在「我的 · 积分」查看明细）。感谢支持！`
+      ).slice(0, 4000);
+
+      // 用户端「消息中心」读取 retrosyn.Message：只为本次真正到账的用户补写站内消息
+      // （同一批次重放时 grantedUserIds 为空，不会重复发消息）；失败不阻断积分发放结果。
+      let message = { written: 0, failed: 0 };
+      for (const uid of res.grantedUserIds || []) {
+        try {
+          await messageDao.create({
+            publicId: newPublicId('msg'),
+            userId: uid,
+            type: 'system',
+            title: noticeTitle,
+            body: noticeContent
+          });
+          message.written += 1;
+        } catch {
+          message.failed += 1;
+        }
+      }
+
+      let announcement = null;
+      if (notify && res.granted > 0) {
+        try {
+          announcement = await announcementService.publish({
+            title: noticeTitle,
+            content: noticeContent,
+            level: 'success',
+            tier: 'popup',
+            audience: 'all',
+            channels: ['inapp']
+          }, operatorUserId);
+        } catch (err) {
+          announcement = { error: String(err?.message || err).slice(0, 300) };
+        }
+      }
+      return reply.result.success(summary, {
+        ...res,
+        grantedUserIds: undefined,
+        summary,
+        message,
+        announcement
+      });
     })
   });
 

@@ -14,8 +14,9 @@
  * - `oauth_client` 由 `10-apps` 启动期自动同步到 `oauth_clients` 表，
  *   模型服务把 `CLIENT_ID` 切到 `model-retrosyn` 后，登录签发的
  *   `session.appId` / JWT `aud` 即为 `model-retrosyn`；
- * - `guard.js` 的 `isSessionAppMismatch` 显式放行 `model-retrosyn` → `retrosyn`，
- *   除此之外的跨应用会话归属校验不变；这不是跨应用换签，不签发任何别的 app 会话；
+ * - `guard.js` 的 `isSessionAppMismatch` 按框架通用 `resolvePermissionAppId` 判归属，
+ *   本应用仅靠上面的 `permission_app_id` 声明即可与 RetroSyn 接口互通，公共守卫层
+ *   不含任何本应用特化；这不是跨应用换签，不签发任何别的 app 会话；
  * - `session.multiDevice: true`：本机模型服务可能部署在多台电脑、同一台电脑换浏览器登录，
  *   均不得被挤下线；`maxSessions: 20` 与框架 maxActiveDevices 对齐，避免并发配额顶掉旧会话。
  *

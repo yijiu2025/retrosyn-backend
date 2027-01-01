@@ -424,23 +424,18 @@ async function applyGuardLogic(opts = {}, request, reply) {
  * @returns {boolean} 是否不一致
  */
 /**
- * 允许的「登录客户端 → API 所属应用」跨应用放行表
+ * 「凭据所属应用 ↔ 请求所属应用」归属判据
  *
- * 模型服务后台（`model-retrosyn`）是本机模型服务的云端登录客户端，本身没有
- * `/api/model-retrosyn/*` 路由；它调用的是 RetroSyn 业务接口
- * （`/api/retrosyn/v1/me`、`/credits`、`/provider-nodes` …），权限命名空间也复用
- * `retrosyn`。若只按字符串相等判归属，模型后台所有业务请求都会被 401
- * `SESSION_APP_MISMATCH` 拦掉。这里只放行这一对显式声明的别名关系，
- * 其它应用之间的会话串用仍然一律拒绝。
+ * 复用框架通用机制 `resolvePermissionAppId`：应用在自己的 `src/app/<app>/config.js`
+ * 声明 `permission_app_id` 后，该登录客户端与命名空间所属 API 路由视为同一权限域，
+ * 归属校验按命名空间比较而非按字符串相等。公共守卫层不认识、也不硬编码任何具体应用名，
+ * 新应用只需声明式配置即可获得桥接。
+ *
+ * 注意这不是跨应用换签：本函数只做归属判定，不签发任何其它 appId 的会话。
  */
-const ALLOWED_APP_SCOPE_BRIDGES = new Map([['model-retrosyn', new Set(['retrosyn'])]]);
-
 function isSessionAppMismatch(requestAppId, credentialAppId) {
   if (!requestAppId || !credentialAppId) return false;
-  const requestApp = String(requestAppId);
-  const credentialApp = String(credentialAppId);
-  if (requestApp === credentialApp) return false;
-  return !ALLOWED_APP_SCOPE_BRIDGES.get(credentialApp)?.has(requestApp);
+  return resolvePermissionAppId(String(requestAppId)) !== resolvePermissionAppId(String(credentialAppId));
 }
 
 function createGuard(systemKey, groupKey, apiKey = null) {

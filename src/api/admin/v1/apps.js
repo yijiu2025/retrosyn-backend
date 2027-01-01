@@ -9,6 +9,7 @@
  * POST   /admin/v1/apps/:appId/uninstall      —— 卸载（必须输入 confirmAppId）
  * PATCH  /admin/v1/apps/:appId                —— 改 name / description 覆盖
  * POST   /admin/v1/apps/restart               —— 落重启请求标记（不自动重启进程）
+ * GET    /admin/v1/apps/:appId/console       —— 该应用的控制台入口（available / mode / url / sections / actions）
  * GET    /admin/v1/apps/:appId/apis          —— 该应用的接口树（系统 / 模块 / 接口）
  * POST   /admin/v1/apps/:appId/apis/toggle   —— 切换某个节点的启用状态
  * PATCH  /admin/v1/apps/:appId/apis          —— 改节点字段（描述 / 白名单 / 是否要求登录）
@@ -351,6 +352,25 @@ async function registerAppRoutes(fastify) {
        */
       await syncGuardConfigFromDb();
       return reply.result.success('获取成功', { ...app, apis: countAppApis(appId) });
+    })
+  });
+
+  registerSecureRoute(fastify, {
+    name: 'adminAppConsole',
+    alias: '应用控制台入口',
+    method: 'GET',
+    url: '/apps/:appId/console',
+    requireLogin: true,
+    requirePermission: ADMIN_PERMISSIONS.APP.READ,
+    schema: { params: appIdParams },
+    handler: withFail(async (request, reply) => {
+      const detail = await getAppDetail(request.params.appId, request.state.user);
+      if (!detail) return reply.code(404).send({ code: 404, message: '应用不存在', data: null });
+      return reply.result.success('获取成功', {
+        appId: detail.appId,
+        name: detail.name,
+        console: detail.console
+      });
     })
   });
 

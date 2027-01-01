@@ -9,7 +9,7 @@
  *   用后丢弃；但如果用户一直不轮询（关页/断网），结果会永远留在库里。
  * - 读路径与领取路径已做惰性过期，本任务做兜底扫描，保证长期不读的残留也被及时清理。
  *
- * 配置（data/scheduler_config.json → tasks.retrosyn-community-result-expire）：
+ * 配置（入口 defaultTasks / data/scheduler_config.json → tasks.community-result-expire）：
  * - `intervalHours`：扫描间隔（默认 1 小时；实际过期由读路径/领取路径保证及时性）
  * - `batchSize`：单轮最多处理多少条
  */

@@ -8,10 +8,10 @@
  * 调度器自带周期分布式锁，多实例下每天全集群只执行一次。
  */
 import { Op } from 'sequelize';
-import { getModel } from '../../../persistence/db/index.js';
-import { createLogger } from '../../../support/log/index.js';
+import { getModel } from '../../../framework/persistence/db/index.js';
+import { createLogger } from '../../../framework/support/log/index.js';
 
-const log = createLogger('framework.scheduler.tasks.retrosyn-node-report-cleanup');
+const log = createLogger('app.retrosyn.scheduler.node-report-cleanup');
 
 const retrosynNodeReportCleanupTask = {
   async run(_app, taskConfig = {}) {

@@ -199,9 +199,7 @@ function assertReady() {
   const required = String(process.env[ENV_REQUIRED] || '').toLowerCase() === 'true';
   if (!required) {
     if (!isEnabled()) {
-      log.warn(
-        `⚠️ [Keys] 未配置 ${ENV_ACTIVE_KEY}，私钥仍以明文入库；生产环境建议配置密钥加密密钥后再启动`
-      );
+      log.warn(`⚠️ [Keys] 未配置 ${ENV_ACTIVE_KEY}，私钥仍以明文入库；生产环境建议配置密钥加密密钥后再启动`);
     }
     return;
   }

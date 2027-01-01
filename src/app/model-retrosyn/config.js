@@ -15,7 +15,9 @@
  *   模型服务把 `CLIENT_ID` 切到 `model-retrosyn` 后，登录签发的
  *   `session.appId` / JWT `aud` 即为 `model-retrosyn`；
  * - `guard.js` 的 `isSessionAppMismatch` 显式放行 `model-retrosyn` → `retrosyn`，
- *   除此之外的跨应用会话归属校验不变。
+ *   除此之外的跨应用会话归属校验不变；这不是跨应用换签，不签发任何别的 app 会话；
+ * - `session.multiDevice: true`：本机模型服务可能部署在多台电脑、同一台电脑换浏览器登录，
+ *   均不得被挤下线；`maxSessions: 20` 与框架 maxActiveDevices 对齐，避免并发配额顶掉旧会话。
  *
  * @author yijiu2025
  * @since 2027-01-01
@@ -26,6 +28,10 @@ const modelRetrosynConfig = {
   builtin: false,
   description: '本地模型服务（retrosyn-infer）管理后台的云端登录客户端；与用户前端共用 RetroSyn 权限空间',
   permission_app_id: 'retrosyn',
+  session: {
+    multiDevice: true,
+    maxSessions: 20
+  },
   oauth_client: {
     client_id: 'model-retrosyn',
     client_name: '模型服务后台',

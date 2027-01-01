@@ -9,7 +9,7 @@
  *     超过 `RETROSIN_COMMUNITY_RESULT_TTL_S`（默认 3600 秒）仍未读取的，直接清空并标记过期。
  * - 显式保存（提交时 `save_result/saveResult`，或调用 `/jobs/:id/save`）：
  *     结果保留，不受用后丢弃影响；仍受 TTL 约束（超时同样过期，避免无限留存）。
- * - 定时任务 `retrosyn-community-result-expire` 兜底清理长期过期的结果；
+ * - 定时任务 `community-result-expire` 兜底清理长期过期的结果；
  *   读路径与领取路径再做惰性过期，保证「及时过期」。
  *
  * 过期/丢弃的判定不新增数据库列：用 `finishedAt`（结果完成时间）+ `paramsJson.saveResult`

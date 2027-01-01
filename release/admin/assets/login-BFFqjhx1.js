@@ -1,0 +1,1 @@
+import{aS as c}from"./main-B_0m4AMM.js";import{d as e,c as o,k as a}from"./icons-rA-QKJ_r.js";import"./_plugin-vue_export-helper-DyOB2dZZ.js";const _=e({__name:"index",props:{ctx:{}},setup(t){return(n,r)=>(o(),a(c,{ctx:t.ctx},null,8,["ctx"]))}});export{_ as default};

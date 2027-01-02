@@ -1,0 +1,1 @@
+import{u as s,s as a,c as u}from"./_plugin-vue_export-helper-BKkSAKML.js";import{l}from"./icons-CbIOhrKK.js";function f(){const{t}=s(),o=l(()=>u());function e(n){a(n)}function c(){e(o.value==="zh-CN"?"en-US":"zh-CN")}return{t,locale:o,setLocale:e,toggle:c}}export{f as u};

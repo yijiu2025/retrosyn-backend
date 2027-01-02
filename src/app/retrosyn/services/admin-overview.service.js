@@ -10,6 +10,8 @@
  */
 import { col, fn, Op } from 'sequelize';
 import { getModel } from '../../../framework/persistence/db/index.js';
+import controlConfigService from './control-config.service.js';
+import controlService from './control.service.js';
 
 /** 与 provider.service.js 的 HEARTBEAT_FRESH_S 保持一致 */
 const HEARTBEAT_FRESH_MS = 90_000;
@@ -96,6 +98,13 @@ async function overview() {
         'dailyUsed',
         'dailyDate',
         'cooldownUntil',
+        'adminDailyLimit',
+        'adminMaxConcurrency',
+        'adminSuspended',
+        'adminSharedOverride',
+        'adminCooldownUntil',
+        'adminTrustLevel',
+        'adminNote',
         'createdAt',
         'updatedAt'
       ],
@@ -190,6 +199,7 @@ async function overview() {
   ]);
 
   const now = Date.now();
+  const globalPolicy = await controlConfigService.values();
   const userNames = new Map(userRows.map(u => [Number(u.id), u.username]));
   const usersActive = userRows.filter(u => Number(u.status) === 1).length;
   const sevenDaysAgo = now - 7 * 24 * 3600 * 1000;
@@ -230,6 +240,14 @@ async function overview() {
       dailyUsed: p.dailyUsed,
       dailyDate: p.dailyDate,
       cooldownUntil: p.cooldownUntil,
+      adminDailyLimit: p.adminDailyLimit,
+      adminMaxConcurrency: p.adminMaxConcurrency,
+      adminSuspended: p.adminSuspended,
+      adminSharedOverride: p.adminSharedOverride,
+      adminCooldownUntil: p.adminCooldownUntil,
+      adminTrustLevel: p.adminTrustLevel,
+      adminNote: p.adminNote,
+      effectivePolicy: controlService.effectiveProviderPolicy(p, globalPolicy),
       createdAt: p.createdAt,
       updatedAt: p.updatedAt
     };
@@ -328,6 +346,7 @@ async function overview() {
       providerId: l.providerId == null ? null : Number(l.providerId),
       consumerUserId: l.consumerUserId == null ? null : Number(l.consumerUserId)
     })),
+    globalPolicy,
     generatedAt: new Date().toISOString()
   };
 }

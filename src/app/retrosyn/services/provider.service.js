@@ -21,6 +21,8 @@ import { badRequest, forbidden, notFound } from '../utils/errors.js';
 import { newPublicId } from '../utils/public-id.js';
 import creditLog from './credit-log.service.js';
 import creditService from './credit.service.js';
+import controlConfigService from './control-config.service.js';
+import controlService from './control.service.js';
 import deviceIdentityService from './device-identity.service.js';
 import resultService from './result.service.js';
 
@@ -221,11 +223,15 @@ function summarizeBusy(payload = {}) {
 }
 
 /** 把一行 Provider 记录解析成派单视角的节点视图（模型清单 + 容量 + 本地负载） */
-function nodeLoadView(row) {
+function nodeLoadView(row, concurrencyOverride = null) {
   const js = parseJson(row.modelsJson);
   const busy = js && typeof js.busy === 'object' && js.busy ? js.busy : null;
-  const dbCap = _clampInt(Number(row.maxConcurrency) || 1, 1, MAX_CONCURRENCY_CAP, 1);
-  const maxConcurrency = busy ? _clampInt(busy.max_concurrency ?? dbCap, 1, MAX_CONCURRENCY_CAP, dbCap) : dbCap;
+  const dbCap = _clampInt(concurrencyOverride ?? (Number(row.maxConcurrency) || 1), 1, MAX_CONCURRENCY_CAP, 1);
+  const busyMax = busy ? _clampInt(busy.max_concurrency ?? dbCap, 1, MAX_CONCURRENCY_CAP, dbCap) : dbCap;
+  const maxConcurrency =
+    concurrencyOverride != null
+      ? Math.min(busyMax, _clampInt(concurrencyOverride, 1, MAX_CONCURRENCY_CAP, dbCap))
+      : busyMax;
   const maxQueue = busy ? _clampInt(busy.max_queue ?? 0, 0, 8, 0) : 0;
   const localInflight = busy
     ? Number(busy.local_pending || 0) + Number(busy.local_running || 0) || Number(busy.local_inflight || 0)
@@ -254,12 +260,18 @@ function nodeLoadView(row) {
  * 可接单 = 开启共享 + 在线 + 心跳新鲜 + 未暂停接单 + 未冷却 + 当日配额未用尽 + 有共享模型。
  */
 async function loadFleet(selfRow) {
-  const freshAfter = new Date(Date.now() - HEARTBEAT_FRESH_S);
+  const g = await controlConfigService.values();
+  const freshAfter = new Date(Date.now() - (Number(g.heartbeat_fresh_ms) || HEARTBEAT_FRESH_S));
   const nowMs = Date.now();
   const today = todayStr();
   const rows = await model().findAll({
-    where: { sharedEnabled: true, status: 'online', lastHeartbeatAt: { [Op.gte]: freshAfter } },
-    attributes: ['id', 'modelsJson', 'maxConcurrency', 'cooldownUntil', 'dailyJobLimit', 'dailyUsed', 'dailyDate'],
+    where: { status: 'online', lastHeartbeatAt: { [Op.gte]: freshAfter } },
+    attributes: [
+      'id', 'ownerUserId', 'anonymous', 'modelsJson', 'maxConcurrency', 'cooldownUntil',
+      'dailyJobLimit', 'dailyUsed', 'dailyDate',
+      'adminDailyLimit', 'adminMaxConcurrency', 'adminSuspended', 'adminSharedOverride',
+      'adminCooldownUntil', 'adminTrustLevel'
+    ],
     limit: 100
   });
   const peers = [];
@@ -268,16 +280,24 @@ async function loadFleet(selfRow) {
     const id = Number(r.id);
     if (seen.has(id)) return;
     seen.add(id);
-    peers.push({ id, ...nodeLoadView(r) });
+    const policy = controlService.effectiveProviderPolicy(r, g);
+    const view = nodeLoadView(r, policy.maxConcurrency);
+    peers.push({ id, ...view, policy, ownerUserId: r.ownerUserId, anonymous: Boolean(r.anonymous) });
   };
   for (const r of rows) {
+    if (!g.allow_anonymous_nodes && r.anonymous) continue;
+    const policy = controlService.effectiveProviderPolicy(r, g);
+    if (!policy.sharedEnabled || policy.suspended) continue;
+    if (Number(r.ownerUserId) > 0) {
+      const ul = await getModel('retrosyn.UserLimit').findOne({ where: { userId: Number(r.ownerUserId) } });
+      if (ul?.suspended || ul?.allowShare === false) continue;
+    }
     const js = parseJson(r.modelsJson);
     if (js && js.accepting_jobs === false) continue;
-    if (r.cooldownUntil && new Date(r.cooldownUntil).getTime() > nowMs) continue;
+    if (policy.cooldownUntil && new Date(policy.cooldownUntil).getTime() > nowMs) continue;
     const used = r.dailyDate === today ? Number(r.dailyUsed) || 0 : 0;
-    const limit = Math.max(1, Number(r.dailyJobLimit) || 200);
-    if (used >= limit) continue;
-    const view = nodeLoadView(r);
+    if (used >= policy.dailyJobLimit) continue;
+    const view = nodeLoadView(r, policy.maxConcurrency);
     if (!view.shared.length) continue;
     push(r);
   }
@@ -608,22 +628,29 @@ async function recoverExpiredLeases() {
  */
 async function hasOnlineRunningModel(excludeProviderId, modelKey) {
   if (!modelKey) return false;
-  const freshAfter = new Date(Date.now() - HEARTBEAT_FRESH_S);
+  const g = await controlConfigService.values();
+  const freshAfter = new Date(Date.now() - (Number(g.heartbeat_fresh_ms) || HEARTBEAT_FRESH_S));
   const rows = await model().findAll({
     where: {
-      sharedEnabled: true,
       status: 'online',
       lastHeartbeatAt: { [Op.gte]: freshAfter },
       ...(excludeProviderId ? { id: { [Op.ne]: excludeProviderId } } : {})
     },
-    attributes: ['id', 'modelsJson', 'maxConcurrency'],
+    attributes: [
+      'id', 'ownerUserId', 'anonymous', 'modelsJson', 'maxConcurrency',
+      'adminDailyLimit', 'adminMaxConcurrency', 'adminSuspended', 'adminSharedOverride', 'adminCooldownUntil'
+    ],
     limit: 100
   });
   const candidates = [];
   for (const r of rows) {
+    if (!g.allow_anonymous_nodes && r.anonymous) continue;
+    const policy = controlService.effectiveProviderPolicy(r, g);
+    if (!policy.sharedEnabled || policy.suspended) continue;
+    if (policy.cooldownUntil && new Date(policy.cooldownUntil).getTime() > Date.now()) continue;
     const js = parseJson(r.modelsJson);
     if (js && js.accepting_jobs === false) continue;
-    const view = nodeLoadView(r);
+    const view = nodeLoadView(r, policy.maxConcurrency);
     if (!view.running.includes(modelKey)) continue;
     candidates.push({ id: Number(r.id), capacity: view.capacity });
   }
@@ -643,13 +670,25 @@ async function hasOnlineRunningModel(excludeProviderId, modelKey) {
 
 async function claim(token, payload = {}) {
   const row = await authenticateNode(token);
+  const g = await controlConfigService.values();
   const retryAfter = 3 + Math.floor(Math.random() * 5);
   const empty = (reason, retry) => ({ job: null, reason, retry_after_s: retry || retryAfter });
-  if (!row.sharedEnabled) return empty('NODE_NOT_SHARED');
-  if (!row.lastHeartbeatAt || Date.now() - new Date(row.lastHeartbeatAt).getTime() > HEARTBEAT_FRESH_S) {
+  // 全局策略与维护态：最高优先级，立即停止派单
+  if (g.dispatch_enabled !== true) return empty('DISPATCH_PAUSED');
+  if (String(g.maintenance_message || '').trim()) return empty('DISPATCH_MAINTENANCE');
+  const policy = controlService.effectiveProviderPolicy(row, g);
+  if (!policy.sharedEnabled) return empty('NODE_NOT_SHARED');
+  if (policy.suspended) return empty('NODE_ADMIN_SUSPENDED');
+  if (!g.allow_anonymous_nodes && row.anonymous) return empty('ANONYMOUS_DISABLED');
+  if (Number(row.ownerUserId) > 0) {
+    const ul = await getModel('retrosyn.UserLimit').findOne({ where: { userId: Number(row.ownerUserId) } });
+    if (ul?.suspended) return empty('USER_SUSPENDED');
+    if (ul?.allowShare === false) return empty('USER_SHARE_DISABLED');
+  }
+  if (!row.lastHeartbeatAt || Date.now() - new Date(row.lastHeartbeatAt).getTime() > (Number(g.heartbeat_fresh_ms) || HEARTBEAT_FRESH_S)) {
     return empty('NODE_STALE');
   }
-  if (row.cooldownUntil && new Date(row.cooldownUntil).getTime() > Date.now()) {
+  if (policy.cooldownUntil && new Date(policy.cooldownUntil).getTime() > Date.now()) {
     return empty('NODE_COOLDOWN');
   }
   const statusJson = parseJson(row.modelsJson);
@@ -658,7 +697,7 @@ async function claim(token, payload = {}) {
   if (!shared.length) return empty('NODE_NO_MODELS');
   // 派单优先级：运行中模型（已加载就绪，可直接执行）> 支持懒加载的模型（需现加载，仅兜底）。
   // 懒加载模型平时不派，除非当前没有任何在线节点以「运行中」方式提供该模型。
-  const selfView = nodeLoadView(row);
+  const selfView = nodeLoadView(row, policy.maxConcurrency);
   const runningModels = Array.isArray(statusJson.running_models) ? statusJson.running_models : [];
   const lazyModels = Array.isArray(statusJson.lazy_load_models) ? statusJson.lazy_load_models : [];
   // 调用方 claim 时携带的 busy 快照（本地其实已不接单/繁忙）：直接让闲，避免心跳间隙领到任务后只能释放
@@ -676,8 +715,7 @@ async function claim(token, payload = {}) {
   });
   const today = todayStr();
   const used = row.dailyDate === today ? Number(row.dailyUsed) || 0 : 0;
-  const limit = Math.max(1, Number(row.dailyJobLimit) || 200);
-  if (used >= limit) return empty('NODE_DAILY_LIMIT');
+  if (used >= policy.dailyJobLimit) return empty('NODE_DAILY_LIMIT');
 
   // 负载与公平份额：派单不只看本节点是否满载，还看「所有可接单节点的在途量」。
   // - 节点在途（active）= 调度器实际派给它的任务数（含缓冲），本节点达到 capacity 即满载；

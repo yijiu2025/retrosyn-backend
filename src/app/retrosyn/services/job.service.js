@@ -6,6 +6,8 @@ import { requestInfer } from './inference-client.js';
 import entitlement from './entitlement.service.js';
 import creditService from './credit.service.js';
 import resultState from './result.service.js';
+import controlConfigService from './control-config.service.js';
+import controlService from './control.service.js';
 
 /** 兼容 MySQL 把 JSON 列建成 longtext 的情况：输出前统一还原成对象/数组 */
 function parseMaybeJson(value) {
@@ -146,6 +148,19 @@ class JobService {
     const smiles = payload.smiles || payload.targetSmiles;
     if (!smiles) throw badRequest('smiles 不能为空');
     assertNotRestricted({ smiles, name: payload.name });
+    if (provider === 'community') {
+      await controlService.assertUserAllowed(user.userId);
+      await controlService.assertUserDailySubmitAllowed(user.userId);
+      const g = await controlConfigService.values();
+      const maxQueue = Number(g.max_queue_size) || 500;
+      const queued = await this.model().count({ where: { provider: 'community', status: 'queued' } });
+      if (queued >= maxQueue) {
+        const err = new Error(`社区任务队列已满（${queued}/${maxQueue}），请稍后再试`);
+        err.code = 'RETROSIN_QUEUE_FULL';
+        err.statusCode = 429;
+        throw err;
+      }
+    }
 
     const provider = payload.provider || 'official';
     const gate = await entitlement.check(user, payload, { provider, kind, mode: payload.mode });

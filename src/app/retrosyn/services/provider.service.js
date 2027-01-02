@@ -1089,8 +1089,10 @@ async function contribution(userId) {
   const durationMs = done.reduce((s, e) => s + Number(e.durationMs || e.duration_ms || 0), 0);
   const providers = await model().findAll({ where: { ownerUserId: userId, anonymous: false } });
   const today = todayStr();
+  const g = await controlConfigService.values();
   const pviews = providers.map(p => {
     const view = publicView(p);
+    const policy = controlService.effectiveProviderPolicy(p, g);
     const ageDays = p.tokenCreatedAt
       ? Math.floor((Date.now() - new Date(p.tokenCreatedAt).getTime()) / 86400000)
       : null;
@@ -1098,9 +1100,11 @@ async function contribution(userId) {
       ...view,
       tokenAgeDays: ageDays,
       tokenRotationSuggested: ageDays !== null && ageDays >= TOKEN_ROTATE_DAYS,
+      sharedEnabled: policy.sharedEnabled,
       dailyUsed: p.dailyDate === today ? Number(p.dailyUsed) || 0 : 0,
-      dailyJobLimit: Number(p.dailyJobLimit) || 200,
-      cooldownUntil: p.cooldownUntil || null
+      dailyJobLimit: policy.dailyJobLimit,
+      dailyJobLimitSource: policy.dailyJobLimitSource,
+      cooldownUntil: policy.cooldownUntil || null
     };
   });
   const online = pviews.filter(

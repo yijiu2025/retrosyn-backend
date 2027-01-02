@@ -23,6 +23,8 @@ import { assertDirectDeviceUrl } from '../utils/url-guard.js';
 import { newPublicId } from '../utils/public-id.js';
 import deviceIdentityService from './device-identity.service.js';
 import providerService from './provider.service.js';
+import controlConfigService from './control-config.service.js';
+import controlService from './control.service.js';
 import { requestInfer } from './inference-client.js';
 
 const HEARTBEAT_FRESH_S = 90_000;
@@ -73,19 +75,21 @@ function deviceTokenOf(row) {
   return `RSA-${row.publicId}.${ts}.${nonce}.${sig}`;
 }
 
-function deviceView(row) {
+async function deviceView(row, globalValues = null) {
   const view = providerService.publicView(row);
   const models = parseJson(view.modelsJson);
   const now = Date.now();
   const last = view.lastHeartbeatAt ? new Date(view.lastHeartbeatAt).getTime() : 0;
   const online = last > 0 && now - last <= HEARTBEAT_FRESH_S;
+  const g = globalValues || (await controlConfigService.values());
+  const policy = controlService.effectiveProviderPolicy(row, g);
   return {
     publicId: view.publicId,
     name: view.name || '未命名模型设备',
     deviceCode: view.deviceCode || '',
     status: online ? 'online' : 'offline',
     online,
-    sharedEnabled: Boolean(view.sharedEnabled),
+    sharedEnabled: policy.sharedEnabled,
     directEnabled: Boolean(view.directEnabled),
     baseUrl: view.baseUrl || '',
     models: Array.isArray(models.registered_models) ? models.registered_models : [],
@@ -99,7 +103,9 @@ function deviceView(row) {
     lastDirectAt: view.lastDirectAt || null,
     createdAt: view.createdAt || null,
     dailyUsed: view.dailyUsed || 0,
-    dailyJobLimit: view.dailyJobLimit || 200,
+    dailyJobLimit: policy.dailyJobLimit,
+    dailyJobLimitSource: policy.dailyJobLimitSource,
+    cooldownUntil: policy.cooldownUntil || null,
     dailyDate: view.dailyDate || null,
     nameFromNode: true
   };
@@ -138,7 +144,7 @@ async function createDevice(userId, payload = {}) {
     directEnabled: false,
     rev: 1
   });
-  return { ...deviceView(row), nodeToken: plain };
+  return { ...(await deviceView(row)), nodeToken: plain };
 }
 
 /** 列出当前用户名下所有模型设备（不含匿名节点） */
@@ -147,7 +153,8 @@ async function listDevices(userId) {
     where: { ownerUserId: userId, anonymous: false },
     order: [['created_at', 'DESC']]
   });
-  return rows.map(deviceView);
+  const g = await controlConfigService.values();
+  return Promise.all(rows.map(row => deviceView(row, g)));
 }
 
 async function ownDevice(userId, publicId) {
@@ -179,7 +186,7 @@ async function updateDevice(userId, publicId, payload = {}) {
   if (row.directEnabled && !row.baseUrl) throw badRequest('开启「直接使用」前请先填写设备访问地址');
   row.rev = (Number(row.rev) || 0) + 1;
   await row.save();
-  return deviceView(row);
+  return await deviceView(row);
 }
 
 /** 轮换设备令牌（明文仅返回一次） */
@@ -192,13 +199,13 @@ async function rotateDevice(userId, publicId) {
   row.status = 'offline';
   row.rev = (Number(row.rev) || 0) + 1;
   await row.save();
-  return { ...deviceView(row), nodeToken: plain };
+  return { ...(await deviceView(row)), nodeToken: plain };
 }
 
 /** 删除设备（贡献账本保留） */
 async function deleteDevice(userId, publicId) {
   const row = await ownDevice(userId, publicId);
-  const data = deviceView(row);
+  const data = await deviceView(row);
   await row.destroy();
   return { deleted: true, publicId: data.publicId, name: data.name };
 }
@@ -244,7 +251,7 @@ async function registerLocalDevice(userId, payload = {}) {
     row.rev = (Number(row.rev) || 0) + 1;
     await row.save();
     await pruneDuplicateAnonymous(deviceCode);
-    return { ok: true, created: false, upgraded: false, device: deviceView(row), nodeToken: plain };
+    return { ok: true, created: false, upgraded: false, device: await deviceView(row), nodeToken: plain };
   }
 
   // 同一设备码的匿名行（未登录共享时产生）：原地升级为托管行，publicId 保持不变
@@ -262,7 +269,7 @@ async function registerLocalDevice(userId, payload = {}) {
     row.rev = (Number(row.rev) || 0) + 1;
     await row.save();
     await pruneDuplicateAnonymous(deviceCode, row.id);
-    return { ok: true, created: false, upgraded: true, device: deviceView(row), nodeToken: plain };
+    return { ok: true, created: false, upgraded: true, device: await deviceView(row), nodeToken: plain };
   }
 
   const plain = 'nsk_' + newPublicId('node').replace(/_/g, '');
@@ -291,7 +298,7 @@ async function registerLocalDevice(userId, payload = {}) {
     directEnabled: false,
     rev: 1
   });
-  return { ok: true, created: true, upgraded: false, device: deviceView(row), nodeToken: plain };
+  return { ok: true, created: true, upgraded: false, device: await deviceView(row), nodeToken: plain };
 }
 
 /** 清理同一设备码下除保留行以外的历史匿名重复行（软删，不再被匿名令牌复用或计入看板） */
@@ -335,7 +342,7 @@ async function runDirect(userId, payload = {}) {
     },
     timeoutMs: Math.max(5000, Math.min(600000, Number(payload.timeoutMs) || 120000))
   });
-  return { ok: true, device: deviceView(row), result: remote };
+  return { ok: true, device: await deviceView(row), result: remote };
 }
 
 const deviceService = {

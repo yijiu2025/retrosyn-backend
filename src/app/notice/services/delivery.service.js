@@ -521,16 +521,23 @@ function appendImagesToHtml(html, urls) {
  */
 const FALLBACK_CONTENT_KEYS = ['content', 'body', 'message', 'detail', 'reason', 'description'];
 const AUTO_USER_VARIABLE_KEYS = new Set([
-  'username', 'email', 'phone', 'uid', 'userId', 'createdAt', 'deptId', 'dept', 'appId', 'app', 'appIds'
+  'username',
+  'email',
+  'phone',
+  'uid',
+  'userId',
+  'createdAt',
+  'deptId',
+  'dept',
+  'appId',
+  'app',
+  'appIds'
 ]);
 
 function fallbackMessage(event, payload, explicitPayload = null) {
   const source = explicitPayload || payload || {};
-  const text = FALLBACK_CONTENT_KEYS.map(key => source[key])
-    .find(value => typeof value === 'string' && value.trim());
-  const subject = (typeof source.title === 'string' && source.title.trim())
-    ? source.title.trim()
-    : `[${event.label}]`;
+  const text = FALLBACK_CONTENT_KEYS.map(key => source[key]).find(value => typeof value === 'string' && value.trim());
+  const subject = typeof source.title === 'string' && source.title.trim() ? source.title.trim() : `[${event.label}]`;
   if (text) {
     return {
       subject,
